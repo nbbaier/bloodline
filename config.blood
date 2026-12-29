@@ -1,11 +1,11 @@
-/// Reads `dots.toml` and works out which link belongs to which file.
-namespace dots
+/// Reads `bloodline.toml` and works out which link belongs to which file.
+namespace bloodline
 
 /// A problem the user has to sort out, already worded for them.
 @derive(Eq, Show)
 pub struct Stop { pub msg: str }
 
-/// One `[[link]]` from `dots.toml`. `to` is an absolute path.
+/// One `[[link]]` from `bloodline.toml`. `to` is an absolute path.
 @derive(Eq, Show)
 pub struct Entry {
     pub from: str
@@ -53,23 +53,23 @@ priv fn clean_from(raw: str) -> Option<str> {
 
 pub fn parse_config(text: str, home: str) -> Vec<Entry> fails { Stop } {
     let doc = toml.parse(text) catch {
-        toml.Error { line, msg, .. } => fail Stop { msg: "dots.toml line $line: $msg" }
+        toml.Error { line, msg, .. } => fail Stop { msg: "bloodline.toml line $line: $msg" }
     }
     let entries: Vec<Entry> = []
     for item in doc.get_array("link") ?? [] {
-        let .Some(raw_from) = item.get_str("from") else { fail Stop { msg: "dots.toml: a [[link]] has no 'from'" } }
-        let .Some(raw_to) = item.get_str("to") else { fail Stop { msg: "dots.toml: the link from '$raw_from' has no 'to'" } }
+        let .Some(raw_from) = item.get_str("from") else { fail Stop { msg: "bloodline.toml: a [[link]] has no 'from'" } }
+        let .Some(raw_to) = item.get_str("to") else { fail Stop { msg: "bloodline.toml: the link from '$raw_from' has no 'to'" } }
         let .Some(from) = clean_from(raw_from) else {
-            fail Stop { msg: "dots.toml: 'from' must be a path inside the repository, not '$raw_from'" }
+            fail Stop { msg: "bloodline.toml: 'from' must be a path inside the repository, not '$raw_from'" }
         }
         let to = std.path.normalize(untilde(raw_to, home))
-        if !std.path.is_abs(to) { fail Stop { msg: "dots.toml: 'to' must start with ~/ or /, not '$raw_to'" } }
+        if !std.path.is_abs(to) { fail Stop { msg: "bloodline.toml: 'to' must start with ~/ or /, not '$raw_to'" } }
         if is_preferences(to, home) {
-            fail Stop { msg: "dots.toml: macOS breaks links in ~/Library/Preferences. Use 'defaults' for '$raw_to'" }
+            fail Stop { msg: "bloodline.toml: macOS breaks links in ~/Library/Preferences. Use 'defaults' for '$raw_to'" }
         }
         entries.push(Entry { from, to, whole: item.get_bool("whole") ?? false })
     }
-    if entries.is_empty() { fail Stop { msg: "dots.toml has no [[link]] entries" } }
+    if entries.is_empty() { fail Stop { msg: "bloodline.toml has no [[link]] entries" } }
     entries
 }
 
@@ -94,20 +94,20 @@ pub fn expand(entries: Vec<Entry>, files: Vec<str>, repo: str) -> Vec<Wanted> fa
             let target = if file == e.from { e.to.clone() } else { "${e.to}${file[e.from.len()..file.len()]}" }
             wanted.push(Wanted { source: std.path.join(repo, file), target })
         }
-        if !found { fail Stop { msg: "dots.toml: the repository has no files at '${e.from}'" } }
+        if !found { fail Stop { msg: "bloodline.toml: the repository has no files at '${e.from}'" } }
         if e.whole { wanted.push(Wanted { source: std.path.join(repo, e.from), target: e.to.clone(), whole: true }) }
     }
     wanted.sort_by_key { w => w.target.clone() }
     for i in 1..wanted.len() {
         if wanted[i].target == wanted[i - 1].target {
-            fail Stop { msg: "dots.toml: two files both want to be linked at '${wanted[i].target}'" }
+            fail Stop { msg: "bloodline.toml: two files both want to be linked at '${wanted[i].target}'" }
         }
     }
     for w in wanted {
         if !w.whole { continue }
         for other in wanted {
             if is_under(other.target, w.target) {
-                fail Stop { msg: "dots.toml: '${other.target}' is inside '${w.target}', which is linked as a whole folder" }
+                fail Stop { msg: "bloodline.toml: '${other.target}' is inside '${w.target}', which is linked as a whole folder" }
             }
         }
     }

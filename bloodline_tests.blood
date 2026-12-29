@@ -1,4 +1,4 @@
-namespace dots
+namespace bloodline
 
 priv fn places() -> Places { Places { home: "/h", repo: "/h/.dotfiles", repo_real: "/h/.dotfiles" } }
 

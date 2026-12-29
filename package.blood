@@ -1,8 +1,8 @@
-/// `dots`: reports whether the files in this dotfiles repository are linked into the home folder.
+/// `bloodline`: reports whether the files in your dotfiles repository are linked into the home folder.
 Package {
-    name: "dots"
+    name: "bloodline"
     version: "0.1.0"
-    entry: "dots.main"
+    entry: "bloodline.main"
     toolchain: "0.0.26"
     deps: [Dep { name: "toml", source: .Blood }]
 }

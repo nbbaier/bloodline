@@ -1,5 +1,5 @@
-/// What `dots` asks `git` about the repository.
-namespace dots
+/// What `bloodline` asks `git` about the repository.
+namespace bloodline
 
 priv fn git(repo: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command("git")

@@ -1,7 +1,7 @@
 /// The command and what it prints.
-namespace dots
+namespace bloodline
 
-priv const VERSION: str = "dots 0.1.0"
+priv const VERSION: str = "bloodline 0.1.0"
 
 /// Checks that the files in your dotfiles repository are linked into your home folder.
 @derive(cli.Command)
@@ -13,13 +13,13 @@ priv fn say(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out
 
 priv fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
-/// Where things are, and every link `dots.toml` asks for.
+/// Where things are, and every link `bloodline.toml` asks for.
 priv fn load() -> (Places, Vec<Wanted>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
     let .Some(raw_home) = std.sys.Env.var_non_empty("HOME") else { fail Stop { msg: "HOME is not set" } }
     let home = std.path.normalize(raw_home)
     let repo = std.path.normalize(std.sys.Env.var_non_empty("DOTFILES") ?? std.path.join(home, ".dotfiles"))
     if !std.path.is_abs(home) || !std.path.is_abs(repo) { fail Stop { msg: "HOME and DOTFILES must be full paths" } }
-    let config = std.path.join(repo, "dots.toml")
+    let config = std.path.join(repo, "bloodline.toml")
     if !std.sys.Fs.exists(config)? { fail Stop { msg: "there is no $config. Set DOTFILES if your repository is elsewhere" } }
     let entries = parse_config(std.sys.Fs.read_text(config)?, home)?
     let wanted = expand(entries, repo_files(repo)?, repo)?
@@ -61,21 +61,21 @@ priv fn status(wanted: Vec<Wanted>, at: Places) -> u8 needs { std.sys.Fs, std.sy
     if u.changed > 0 { say("${count(u.changed, "uncommitted change", "uncommitted changes")} in ${tilde(at.repo, at.home)}") }
     match u.unpushed {
         .Some(n) => if n > 0 { say("${count(n, "commit", "commits")} not pushed") },
-        .None => say("This branch follows no remote branch, so dots can't tell what is pushed."),
+        .None => say("This branch follows no remote branch, so bloodline can't tell what is pushed."),
     }
     if clean { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let verb = cli.parse_versioned<Verb>("dots", VERSION, std.os.args()) catch { e => return cli.report(e) }
+        let verb = cli.parse_versioned<Verb>("bloodline", VERSION, std.os.args()) catch { e => return cli.report(e) }
         try {
             let (at, wanted) = load()?
             match verb { .Status => status(wanted, at)? }
         } catch {
-            Stop { msg } => { std.sys.Stdio.eprintln("dots: $msg"); 2 },
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("dots: $path: ${kind.message()}"); 2 },
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("dots: a file that should be text isn't"); 2 },
+            Stop { msg } => { std.sys.Stdio.eprintln("bloodline: $msg"); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodline: $path: ${kind.message()}"); 2 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodline: a file that should be text isn't"); 2 },
         }
     }
 }

@@ -1,5 +1,5 @@
 /// Compares what should be linked with what is there. Nothing in this file changes anything.
-namespace dots
+namespace bloodline
 
 @derive(Eq, Show)
 pub enum State {
