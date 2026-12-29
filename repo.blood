@@ -49,6 +49,6 @@ pub fn unsaved(repo: str) -> Unsaved needs { std.sys.Process } fails { Stop } {
     let ahead = std.sys.Process.run_status(git(repo, ["rev-list", "--count", "@{upstream}..HEAD"])) catch {
         std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
     }
-    let unpushed: Option<u64> = if ahead.status is .Code(c) && c == 0 { try { .Some(std.num.parse_u64(ahead.stdout.trim())?) } catch { std.Malformed { .. } => .None } } else { .None }
+    let unpushed: Option<u64> = if ahead.status is .Code(c) && c == 0 { try { .Some(std.num.parse_u64(ahead.stdout.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None } } else { .None }
     Unsaved { changed, unpushed }
 }
