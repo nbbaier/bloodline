@@ -1,0 +1,164 @@
+namespace dots
+
+priv fn places() -> Places { Places { home: "/h", repo: "/h/.dotfiles", repo_real: "/h/.dotfiles", state: "/h/.local/state/dots" } }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv const CONFIG: str = "[[link]]\nfrom = 'config'\nto = '~/.config'\n[[link]]\nfrom = 'config/kar'\nto = '~/.config/kar'\nwhole = true\n[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+
+priv fn why(text: str) -> str { try { let _ = parse_config(text, "/h")?; "" } catch { Stop { msg } => msg } }
+
+test "a folder links each file, and a more specific entry wins" {
+    let entries = parse_config(CONFIG, "/h")?
+    let w = expand(entries, ["config/a", "config/b c/d", "config/kar/k.json", "z/.zshenv", "README.md"], "/r")?
+    assert w == [
+        Wanted { source: "/r/config/a", target: "/h/.config/a" },
+        Wanted { source: "/r/config/b c/d", target: "/h/.config/b c/d" },
+        Wanted { source: "/r/config/kar", target: "/h/.config/kar", whole: true },
+        Wanted { source: "/r/z/.zshenv", target: "/h/.zshenv" },
+    ]
+}
+
+test "a bad config is refused rather than read as fewer links" {
+    assert why("").contains("no [[link]]")
+    assert why("[[link]]\nfrom = 'a'\n").contains("no 'to'")
+    assert why("[[link]]\nfrom = '../a'\nto = '~/a'\n").contains("inside the repository")
+    assert why("[[link]]\nfrom = 'a'\nto = 'a'\n").contains("must start with")
+    assert why("[[link]]\nfrom = 'a'\nto = '~/Library/Preferences/x.plist'\n").contains("defaults")
+    let missing = try { let _ = expand(parse_config(CONFIG, "/h")?, ["config/a"], "/r")?; "" } catch { Stop { msg } => msg }
+    assert missing.contains("no files at 'config/kar'")
+}
+
+test "every state is told apart" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/config/f", "one")?
+        put("/h/.dotfiles/config/old", "x")?
+        let w = Wanted { source: "/h/.dotfiles/config/f", target: "/h/.config/f" }
+        assert inspect(w, at)? == .Missing
+        put("/h/.config/f", "one")?
+        assert inspect(w, at)? == .Same
+        put("/h/.config/f", "two")?
+        assert inspect(w, at)? == .Replaced
+        std.sys.Fs.remove("/h/.config/f")?
+        std.sys.Fs.symlink("/h/.dotfiles/config/f", "/h/.config/f")?
+        assert inspect(w, at)? == .Linked
+        std.sys.Fs.remove("/h/.config/f")?
+        std.sys.Fs.symlink("../.dotfiles/config/f", "/h/.config/f")?
+        assert inspect(w, at)? == .Linked
+        std.sys.Fs.remove("/h/.config/f")?
+        std.sys.Fs.symlink("/h/.dotfiles/config/gone", "/h/.config/f")?
+        assert inspect(w, at)? == .Moved
+        std.sys.Fs.remove("/h/.config/f")?
+        std.sys.Fs.symlink("/elsewhere", "/h/.config/f")?
+        assert inspect(w, at)? == .Foreign { to: "/elsewhere" }
+        std.sys.Fs.remove("/h/.config/f")?
+        std.sys.Fs.make_dir_all("/h/.config/f")?
+        assert inspect(w, at)? == .Folder
+    }
+}
+
+test "a target reached through a linked folder is never replaced" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/config/git/config", "x")?
+        std.sys.Fs.make_dir_all("/h/.config")?
+        std.sys.Fs.symlink("/h/.dotfiles/config/git", "/h/.config/git")?
+        let w = Wanted { source: "/h/.dotfiles/config/git/config", target: "/h/.config/git/config" }
+        assert inspect(w, at)? == .Linked
+        put_right(w, at, "s")?
+        assert std.sys.Fs.lstat("/h/.dotfiles/config/git/config")?.kind is .File
+        let other = Wanted { source: "/h/.dotfiles/other", target: "/h/.config/git/config" }
+        assert inspect(other, at)? is .Blocked { .. }
+    }
+}
+
+test "apply links, removes only its own leftovers, and records what it made" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/config/f", "one")?
+        std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.mine")?
+        std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.stray")?
+        std.sys.Fs.symlink("/other", "/h/.theirs")?
+        put("/h/.real", "keep me")?
+        let wanted: Vec<Wanted> = [Wanted { source: "/h/.dotfiles/config/f", target: "/h/.f" }]
+        let record: Vec<str> = ["/h/.mine", "/h/.theirs", "/h/.real"]
+        let plan = make_plan(wanted, record, at)?
+        assert plan.leftovers == ["/h/.mine"]
+        assert plan.strays == ["/h/.stray"]
+        carry_out(plan, record, at, "s")?
+        assert !std.sys.Fs.exists("/h/.mine")?
+        assert std.sys.Fs.exists("/h/.stray")? && std.sys.Fs.exists("/h/.theirs")?
+        assert std.sys.Fs.read_text("/h/.real")? == "keep me"
+        assert std.sys.Fs.read_link("/h/.f")? == "/h/.dotfiles/config/f"
+        assert read_record(at)? == ["/h/.f"]
+    }
+}
+
+test "fix keeps a copy of whichever version loses" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/.f" }
+        put(w.source, "repo")?
+        put(w.target, "live")?
+        let kept = back_up_and_link(w.source, w.target, at, "s")?
+        assert std.sys.Fs.read_text(kept)? == "live" && std.sys.Fs.read_text(w.source)? == "repo"
+        std.sys.Fs.remove(w.target)?
+        put(w.target, "live again")?
+        let old = keep_live(w, at, "s")?
+        assert std.sys.Fs.read_text(old)? == "repo" && std.sys.Fs.read_text(w.source)? == "live again"
+        assert inspect(w, at)? == .Linked
+    }
+}
+
+test "a backup never overwrites an earlier one" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.f", "1")?
+        let a = set_aside("/h/.f", at, "s")?
+        put("/h/.f", "2")?
+        let b = set_aside("/h/.f", at, "s")?
+        assert a != b && std.sys.Fs.read_text(a)? == "1" && std.sys.Fs.read_text(b)? == "2"
+    }
+}
+
+test "a folder of links can become one link, a folder with real files can't" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/kar/k.json", "x")?
+        std.sys.Fs.make_dir_all("/h/.config/kar")?
+        std.sys.Fs.symlink("/h/.dotfiles/kar/k.json", "/h/.config/kar/k.json")?
+        let w = Wanted { source: "/h/.dotfiles/kar", target: "/h/.config/kar", whole: true }
+        assert inspect(w, at)? == .OldFolder
+        put("/h/.config/kar/backup.json", "mine")?
+        assert inspect(w, at)? == .Folder
+        std.sys.Fs.remove("/h/.config/kar/backup.json")?
+        put_right(w, at, "s")?
+        assert inspect(w, at)? == .Linked
+    }
+}
+
+test "add puts a file where the config expects it" {
+    let entries = parse_config(CONFIG, "/h")?
+    assert place_for("/h/.config/x/y", .None, entries, "/h")? == Home { file: "config/x/y", needs_entry: false }
+    assert place_for("/h/.foo", .None, entries, "/h")? == Home { file: "home/.foo", needs_entry: true }
+    assert place_for("/h/.foo", .Some("foo/.foo"), entries, "/h")? == Home { file: "foo/.foo", needs_entry: true }
+    let text = with_entry("# hi\n[[link]]\nfrom = 'a'\nto = '~/a'", "q\"uote", "~/b")
+    let after = parse_config(text, "/h")?
+    assert text.starts_with("# hi") && after.len() == 2 && after[1].from == "q\"uote" && after[1].to == "/h/b"
+}
+
+priv fn hit(s: str) -> bool { !find_secrets("/h/.x", s).is_empty() }
+
+test "secrets are noticed, ordinary settings aren't" {
+    assert hit("export GH=ghp_abcdefghijklmnopqrstuvwxyz0123")
+    assert hit("-----BEGIN OPENSSH PRIVATE KEY-----")
+    assert hit("password = \"hunter2hunter2\"")
+    assert !hit("task-runner-with-a-long-name = 1")
+    assert !hit("password = $$PASSWORD_FROM_KEYCHAIN_1")
+    assert !hit("token: \n[user]\nname = me")
+    assert !find_secrets("/h/.netrc", "").is_empty()
+}

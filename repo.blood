@@ -1,0 +1,54 @@
+/// What `dots` asks `git` about the repository.
+namespace dots
+
+priv fn git(repo: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(repo.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    cmd
+}
+
+priv fn git_out(repo: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    try { std.sys.Process.run(git(repo, args))?.stdout } catch {
+        std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" },
+        std.sys.Nonzero { .. } => fail Stop { msg: "'git ${args[0]}' failed in $repo" },
+    }
+}
+
+/// Tracked files and new ones that aren't ignored, relative to the repository, that exist now.
+pub fn repo_files(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let files: Vec<str> = []
+    for f in std.text.split(git_out(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?, "\u{0}") {
+        if f.is_empty() || f == ".DS_Store" || f.ends_with("/.DS_Store") { continue }
+        let .Some(kind) = kind_at(std.path.join(repo, f))? else { continue }
+        // A submodule is listed as its folder.
+        if kind is .Dir { continue }
+        files.push(f.clone())
+    }
+    files
+}
+
+pub fn is_ignored(repo: str, file: str) -> bool needs { std.sys.Process } fails { Stop } {
+    let out = std.sys.Process.run_status(git(repo, ["check-ignore", "-q", "--no-index", "--", file.clone()])) catch {
+        std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
+    }
+    out.status is .Code(c) && c == 0
+}
+
+@derive(Copy)
+pub struct Unsaved {
+    pub changed: u64
+    /// `.None` when the branch follows no remote branch.
+    pub unpushed: Option<u64>
+}
+
+pub fn unsaved(repo: str) -> Unsaved needs { std.sys.Process } fails { Stop } {
+    let changed: u64 = 0
+    for line in std.text.split(git_out(repo, ["status", "--porcelain"])?, "\n") { if !line.is_empty() { changed += 1 } }
+    let ahead = std.sys.Process.run_status(git(repo, ["rev-list", "--count", "@{upstream}..HEAD"])) catch {
+        std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
+    }
+    let unpushed: Option<u64> = if ahead.status is .Code(c) && c == 0 { try { .Some(std.num.parse_u64(ahead.stdout.trim())?) } catch { std.Malformed { .. } => .None } } else { .None }
+    Unsaved { changed, unpushed }
+}
