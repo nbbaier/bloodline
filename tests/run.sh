@@ -9,7 +9,7 @@ top=$(cd "$top" && pwd -P)
 trap 'rm -rf "$top"' EXIT
 export HOME="$top/my home"
 unset DOTFILES XDG_STATE_HOME XDG_CONFIG_HOME
-R="$HOME/.dotfiles" S="$HOME/.local/state/dots"
+R="$HOME/.dotfiles"
 code="$HOME/Library/Application Support/Code/User"
 mkdir -p "$R"
 (cd "$here" && git ls-files -z --cached --others --exclude-standard -- . ':!system/plugins' | tar --null -T - -cf - 2>/dev/null) | tar -xf - -C "$R"
@@ -30,69 +30,29 @@ ln -sf "$R/apps/vscode/settings.json" "$code/settings.json"
 for f in "$R"/apps/vscode/snippets/*; do ln -sf "$f" "$code/snippets/$(basename "$f")"; done
 ln -sf "$R/apps/cursor/settings.json" "$HOME/Library/Application Support/Cursor/User/settings.json"
 
+rm -f "$R/.git/index.lock"; touch "$R/README.md"   # a stale index, which git status likes to rewrite
+index=$(cksum "$R/.git/index")
 before=$(tree)
 run status; ok 'links made by the old scripts are all recognised' '[ $rc = 0 ] && [[ $out == *"links are in place"* ]]'
-ok 'status changes nothing' '[ "$before" = "$(tree)" ]'
-run apply; ok 'apply on a good setup only writes the record' '[ $rc = 0 ] && [ -f "$S/links" ] && [ "$before" = "$(tree | grep -v "local")" ]'
 
-# A fresh home folder.
-rm -rf "$HOME/.config" "$HOME/.zshenv" "$HOME/.jq" "$HOME/Library" "$HOME/.local"
-before=$(tree)
-run apply --dry-run; ok 'a dry run changes nothing' '[ $rc = 0 ] && [ "$before" = "$(tree)" ]'
-run apply; ok 'apply builds everything from nothing' '[ $rc = 0 ]'
-run status; ok 'and status agrees' '[ $rc = 0 ]'
-ok 'a path with spaces works' '[ "$(readlink "$code/settings.json")" = "$R/apps/vscode/settings.json" ]'
-
-# An app replaces a link with a file.
 T="$HOME/.config/topgrade.toml"
 rm "$T"; echo live > "$T"; rm "$HOME/.jq"
-run status; ok 'status names a replaced link' '[ $rc = 1 ] && [[ $out == *"replaced   ~/.config/topgrade.toml"* ]]'
+rm "$code/settings.json"; cp "$R/apps/vscode/settings.json" "$code/settings.json"
+ln -sf /elsewhere "$HOME/.zshenv"; ln -s "$R/gone" "$HOME/.old"
 before=$(tree)
-run apply; ok 'apply changes nothing while something needs a decision' '[ $rc = 1 ] && [ "$before" = "$(tree)" ]'
-run fix "$T"; ok 'fix without a terminal shows the diff and stops' '[ $rc = 2 ] && [[ $out == *"+live"* ]] && [ "$before" = "$(tree)" ]'
-run fix '~/.config/topgrade.toml' --keep live
-ok 'fix --keep live' '[ $rc = 0 ] && [ -L "$T" ] && [ "$(cat "$R/config/topgrade.toml")" = live ]'
-ok 'the old repository version is kept' 'git -C "$R" show HEAD:config/topgrade.toml | cmp -s - "$S"/backups/*/.dotfiles/config/topgrade.toml'
-rm "$T"; echo other > "$T"
-(cd "$HOME/.config" && "$bin" fix topgrade.toml --keep repo >/dev/null); rc=$?
-ok 'fix --keep repo, from a relative path' '[ $rc = 0 ] && [ -L "$T" ] && [ "$(cat "$T")" = live ] && grep -rqx other "$S/backups"'
-rm "$T"; echo 'k = ghp_abcdefghijklmnopqrstuvwxyz0123' > "$T"
-run fix "$T" --keep live; ok 'fix refuses a live file with a token, without printing it' '[ $rc = 2 ] && [ ! -L "$T" ] && [[ $(echo "$out" | grep "^dots:") != *ghp_* ]]'
-cp "$R/config/topgrade.toml" "$T"
-run apply; ok 'apply relinks an identical file and the missing link' '[ $rc = 0 ] && [ -L "$T" ] && [ -L "$HOME/.jq" ]'
-
-# Files that move or go away.
-git -C "$R" mv config/bat/config config/bat/moved
-run apply; ok 'a renamed file loses its old link and gains a new one' '[ $rc = 0 ] && [ ! -L "$HOME/.config/bat/config" ] && [ -L "$HOME/.config/bat/moved" ]'
-ln -s "$R/gone" "$HOME/.old"
-run status; ok 'a broken link dots did not make is only reported' '[ $rc = 1 ] && [[ $out == *"stray      ~/.old"* ]]'
-run apply; ok 'and apply leaves it' '[ -L "$HOME/.old" ]'; rm "$HOME/.old"
-
-# Adding files.
-mkdir -p "$HOME/.config/new app"; echo hi > "$HOME/.config/new app/c.toml"; chmod 755 "$HOME/.config/new app/c.toml"
-run add "$HOME/.config/new app/c.toml"; ok 'add under a linked folder' '[ $rc = 0 ] && [ -L "$HOME/.config/new app/c.toml" ] && [ -x "$R/config/new app/c.toml" ] && git -C "$R" diff --quiet HEAD -- dots.toml'
-echo rc > "$HOME/.foorc"
-run add "$HOME/.foorc"; ok 'add elsewhere writes an entry' '[ $rc = 0 ] && [ -L "$HOME/.foorc" ] && [ -f "$R/home/.foorc" ] && tail -2 "$R/dots.toml" | grep -q foorc'
-run status; ok 'both are recognised afterwards' '[ $rc = 0 ]'
-echo 'token = "abcd1234efgh5678"' > "$HOME/.barrc"
-run add "$HOME/.barrc"; ok 'add refuses a secret' '[ $rc = 2 ] && [ ! -L "$HOME/.barrc" ] && [[ $out != *abcd1234* ]]'
-run add "$HOME/.barrc" --allow-secrets --as misc/barrc; ok 'unless told otherwise, and --as picks the place' '[ $rc = 0 ] && [ -f "$R/misc/barrc" ]'
-mkdir -p "$HOME/.config/litecli"; echo x > "$HOME/.config/litecli/history"
-run add "$HOME/.config/litecli/history"; ok 'add refuses an ignored file' '[ $rc = 2 ] && [ ! -L "$HOME/.config/litecli/history" ]'
-mkdir -p "$HOME/Library/Preferences"; echo x > "$HOME/Library/Preferences/a.plist"
-run add "$HOME/Library/Preferences/a.plist"; ok 'add refuses a preference file' '[ $rc = 2 ] && [[ $out == *defaults* ]]'
-run add "$HOME/.zshenv"; ok 'add refuses what is already managed' '[ $rc = 2 ]'
-run add "$R/README.md"; ok 'add refuses a file inside the repository' '[ $rc = 2 ]'
-
-# Failure part of the way.
-if [ "$(id -u)" != 0 ]; then
-    rm "$HOME/.jq" "$HOME/.config/aerospace/aerospace.toml"; chmod 555 "$HOME/.config/aerospace"
-    run apply; ok 'a failure is reported' '[ $rc = 2 ]'
-    chmod 755 "$HOME/.config/aerospace"
-    run apply; ok 'and a second run finishes the job' '[ $rc = 0 ] && [ -L "$HOME/.jq" ]'
-fi
+run status; ok 'a bad setup exits 1' '[ $rc = 1 ]'
+ok 'a replaced link' '[[ $out == *"replaced   ~/.config/topgrade.toml"* ]]'
+ok 'a missing link' '[[ $out == *"missing    ~/.jq"* ]]'
+ok 'an identical real file, in a path with spaces' '[[ $out == *"unlinked   ~/Library/Application Support/Code/User/settings.json"* ]]'
+ok 'a link to somewhere else' '[[ $out == *"elsewhere  ~/.zshenv (links to /elsewhere)"* ]]'
+ok 'a broken link into the repository' '[[ $out == *"broken     ~/.old"* ]]'
+ok 'the diff command it prints works' 'eval "$(echo "$out" | sed -n "s/^ *-> //p")" | grep -q "^> live"'
+ok 'status changes nothing, including the git index' '[ "$before" = "$(tree)" ] && [ "$index" = "$(cksum "$R/.git/index")" ]'
+echo x >> "$R/README.md"
+run status; ok 'uncommitted changes' '[[ $out == *"1 uncommitted change in"* ]]'
+for verb in apply add fix; do run $verb; ok "there is no $verb" '[ $rc != 0 ] && [ -f "$T" ] && [ ! -L "$T" ]'; done
 printf 'nonsense' >> "$R/dots.toml"; before=$(tree)
-run apply; ok 'a broken config stops everything' '[ $rc = 2 ] && [[ $out == *"dots.toml line"* ]] && [ "$before" = "$(tree)" ]'
+run status; ok 'a broken config stops everything' '[ $rc = 2 ] && [[ $out == *"dots.toml line"* ]] && [ "$before" = "$(tree)" ]'
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

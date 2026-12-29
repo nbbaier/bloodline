@@ -1,12 +1,8 @@
-/// `dots`: links the files in this dotfiles repository into the home folder and keeps them linked.
+/// `dots`: reports whether the files in this dotfiles repository are linked into the home folder.
 Package {
     name: "dots"
     version: "0.1.0"
     entry: "dots.main"
     toolchain: "0.0.26"
-    deps: [
-        Dep { name: "toml", source: .Blood }
-        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
-    ]
-    ffi: Ffi {}
+    deps: [Dep { name: "toml", source: .Blood }]
 }

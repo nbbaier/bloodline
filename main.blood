@@ -1,120 +1,64 @@
-/// The commands and what they print.
+/// The command and what it prints.
 namespace dots
 
 priv const VERSION: str = "dots 0.1.0"
 
-@derive(cli.Command, Copy)
-priv struct ApplyArgs {
-    @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
-}
-
-@derive(cli.Command)
-priv struct AddArgs {
-    @cli.Command(positional: true, value_name: "FILE", help: "The file to move into the repository") file: str,
-    @cli.Command(long: "as", value_name: "PATH", help: "Where to put it in the repository") place: Option<str> = .None,
-    @cli.Command(help: "Add it even if it looks like it holds a password or key") allow_secrets: bool,
-}
-
-@derive(cli.Command)
-priv struct FixArgs {
-    @cli.Command(positional: true, value_name: "PATH", help: "The path that should be a link") file: str,
-    @cli.Command(value_name: "live|repo", help: "Which version to keep, without asking") keep: Option<str> = .None,
-    @cli.Command(help: "Keep the live version even if it looks like it holds a password or key") allow_secrets: bool,
-}
-
-/// Keeps the files in your dotfiles repository linked into your home folder.
+/// Checks that the files in your dotfiles repository are linked into your home folder.
 @derive(cli.Command)
 priv enum Verb {
     @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status,
-    @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
-    @cli.Command(help: "Move a file into the repository and link it back") Add(AddArgs),
-    @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
-}
-
-/// Everything read before a command starts.
-priv struct Setup {
-    at: Places
-    config_path: str
-    config_text: str
-    entries: Vec<Entry>
-    wanted: Vec<Wanted>
-    record: Vec<str>
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out_or_broken_pipe("$text\n") ?? false }
 
 priv fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
-priv fn load() -> Setup needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
+/// Where things are, and every link `dots.toml` asks for.
+priv fn load() -> (Places, Vec<Wanted>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
     let .Some(raw_home) = std.sys.Env.var_non_empty("HOME") else { fail Stop { msg: "HOME is not set" } }
     let home = std.path.normalize(raw_home)
     let repo = std.path.normalize(std.sys.Env.var_non_empty("DOTFILES") ?? std.path.join(home, ".dotfiles"))
     if !std.path.is_abs(home) || !std.path.is_abs(repo) { fail Stop { msg: "HOME and DOTFILES must be full paths" } }
-    let config_path = std.path.join(repo, "dots.toml")
-    if !std.sys.Fs.exists(config_path)? { fail Stop { msg: "there is no $config_path. Set DOTFILES if your repository is elsewhere" } }
-    let state_home = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
-    let at = Places { repo_real: std.sys.Fs.resolve(repo)?, state: std.path.join(state_home, "dots"), home, repo }
-    let config_text = std.sys.Fs.read_text(config_path)?
-    let entries = parse_config(config_text, at.home)?
-    let wanted = expand(entries, repo_files(at.repo)?, at.repo)?
-    let record = read_record(at)?
-    Setup { at, config_path, config_text, entries, wanted, record }
+    let config = std.path.join(repo, "dots.toml")
+    if !std.sys.Fs.exists(config)? { fail Stop { msg: "there is no $config. Set DOTFILES if your repository is elsewhere" } }
+    let entries = parse_config(std.sys.Fs.read_text(config)?, home)?
+    let wanted = expand(entries, repo_files(repo)?, repo)?
+    (Places { repo_real: std.sys.Fs.resolve(repo)?, home, repo }, wanted)
 }
 
-priv fn stamp() -> str needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall()
-    std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%Y%m%d-%H%M%S")
-}
+/// `path` quoted for a shell.
+pub fn quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
 
-/// One line on what is wrong at a path, and one on what to do. Empty for a good link.
-priv fn describe(item: Item, home: str) -> (str, str) {
+/// What is wrong at a path. Empty for a good link.
+priv fn describe(item: Item, home: str) -> str {
     let path = tilde(item.wanted.target, home)
     match item.state {
-        .Linked => ("", ""),
-        .Missing => ("missing    $path", ""),
-        .Moved => ("moved      $path", ""),
-        .Same => ("unlinked   $path (a real file, same content)", ""),
-        .OldFolder => ("unlinked   $path (a folder of links; the folder itself should be linked)", ""),
-        .Replaced => ("replaced   $path (a real file, different content)", "dots fix '$path'"),
-        .Folder => ("replaced   $path (a real folder)", if item.wanted.whole { "dots fix '$path'" } else { "move it out of the way" }),
-        .Foreign { to } => ("elsewhere  $path (links to ${tilde(to, home)})", "dots fix '$path'"),
-        .Blocked { why } => ("blocked    $path ($why)", "sort this out by hand"),
+        .Linked => "",
+        .Missing => "missing    $path",
+        .Moved => "moved      $path (links to another place in the repository)",
+        .Same => "unlinked   $path (a real file, same content)",
+        .OldFolder => "unlinked   $path (a folder of links; the folder itself should be linked)",
+        .Replaced => "replaced   $path (a real file, different content)",
+        .Folder => "replaced   $path (a real folder)",
+        .Foreign { to } => "elsewhere  $path (links to ${tilde(to, home)})",
+        .Blocked { why } => "blocked    $path ($why)",
     }
 }
 
-/// Lists everything in `plan` that isn't right.
-priv fn print_plan(plan: Plan, home: str) needs { std.sys.Stdio } {
+priv fn status(wanted: Vec<Wanted>, at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let plan = make_plan(wanted, at)?
+    let good: u64 = 0
     for item in plan.items {
-        let (problem, remedy) = describe(item, home)
-        if problem.is_empty() { continue }
-        say(problem)
-        if !remedy.is_empty() { say("           -> $remedy") }
+        if item.state is .Linked { good += 1; continue }
+        say(describe(item, at.home))
+        if item.state is .Replaced { say("           -> diff ${quoted(item.wanted.source)} ${quoted(item.wanted.target)}") }
     }
-    for path in plan.leftovers { say("leftover   ${tilde(path, home)}") }
-}
-
-priv fn print_strays(plan: Plan, home: str) needs { std.sys.Stdio } {
-    for path in plan.strays {
-        say("stray      ${tilde(path, home)} (a broken link into the repository that dots didn't make)")
-        say("           -> rm '${tilde(path, home)}'")
-    }
-}
-
-priv fn status(s: Setup) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop, std.sys.IoError } {
-    let plan = make_plan(s.wanted, s.record, s.at)?
-    print_plan(plan, s.at.home)
-    print_strays(plan, s.at.home)
+    for path in plan.strays { say("broken     ${tilde(path, at.home)} (links to a file that is gone from the repository)") }
     let clean = plan.is_clean()
-    if clean { say("All ${count(plan.items.len(), "link is", "links are")} in place.") } else {
-        let good: u64 = 0
-        for item in plan.items { if item.state is .Linked { good += 1 } }
-        say("\n$good of ${count(plan.items.len(), "link is", "links are")} in place.")
-        if plan.conflicts() == 0 && (good < plan.items.len() || !plan.leftovers.is_empty()) {
-            say("Run 'dots apply' to put the rest right.")
-        }
-    }
-    let u = unsaved(s.at.repo)?
-    if u.changed > 0 { say("${count(u.changed, "uncommitted change", "uncommitted changes")} in ${tilde(s.at.repo, s.at.home)}") }
+    let total = count(plan.items.len(), "link is", "links are")
+    say(if clean { "All $total in place." } else { "\n$good of $total in place." })
+    let u = unsaved(at.repo)?
+    if u.changed > 0 { say("${count(u.changed, "uncommitted change", "uncommitted changes")} in ${tilde(at.repo, at.home)}") }
     match u.unpushed {
         .Some(n) => if n > 0 { say("${count(n, "commit", "commits")} not pushed") },
         .None => say("This branch follows no remote branch, so dots can't tell what is pushed."),
@@ -122,168 +66,12 @@ priv fn status(s: Setup) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proces
     if clean { 0 } else { 1 }
 }
 
-priv fn apply(s: Setup, args: ApplyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
-    let plan = make_plan(s.wanted, s.record, s.at)?
-    print_plan(plan, s.at.home)
-    let stuck = plan.conflicts()
-    if stuck > 0 {
-        std.sys.Stdio.eprintln("dots: ${count(stuck, "path needs", "paths need")} a decision first, so nothing was changed")
-        return 1
-    }
-    let todo = plan.leftovers.len()
-    for item in plan.items { if !(item.state is .Linked) { todo += 1 } }
-    if args.dry_run {
-        say(if todo == 0 { "Nothing to change." } else { "Dry run: ${count(todo, "path", "paths")} would be put right. Nothing was changed." })
-        return 0
-    }
-    carry_out(plan, s.record, s.at, stamp())?
-    say(if todo == 0 { "All ${count(plan.items.len(), "link is", "links are")} in place." } else { "Put ${count(todo, "path", "paths")} right." })
-    0
-}
-
-/// The full path of something the user typed, without following links.
-priv fn full_path(raw: str, home: str) -> str needs { std.sys.FsSys } fails { std.sys.IoError } {
-    let path = untilde(raw, home)
-    std.path.normalize(if std.path.is_abs(path) { path } else { std.path.join(std.sys.cwd()?, path) })
-}
-
-/// Stops if the file looks like it holds a secret. Never prints the secret itself.
-priv fn check_secrets(path: str, allow: bool, home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    let found = find_secrets(path, std.sys.Fs.read(path)?)
-    if found.is_empty() { return }
-    for f in found {
-        let where = if f.line == 0 { "" } else { "line ${f.line}: " }
-        std.sys.Stdio.eprintln("dots: ${tilde(path, home)}: $where${f.what}")
-    }
-    if !allow { fail Stop { msg: "nothing was changed. If this is fine to commit, run it again with --allow-secrets" } }
-}
-
-priv fn add(s: Setup, args: AddArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } fails { Stop, std.sys.IoError } {
-    let home = s.at.home.clone()
-    let path = full_path(args.file, home)?
-    let name = tilde(path, home)
-    for w in s.wanted {
-        if w.target == path { fail Stop { msg: "$name is already in the repository. Use 'dots fix' or 'dots apply'" } }
-    }
-    if is_preferences(path, home) { fail Stop { msg: "macOS breaks links in ~/Library/Preferences. Use 'defaults' for $name" } }
-    if in_repo(path, s.at) || is_inside_repo(path, s.at) { fail Stop { msg: "$name is already inside the repository" } }
-    match kind_at(path)? {
-        .None => fail Stop { msg: "there is no file at $name" },
-        .Some(.File) => {},
-        .Some(.Symlink) => fail Stop { msg: "$name is a link, not a real file" },
-        .Some(.Dir) => fail Stop { msg: "$name is a folder. Add the files in it one at a time" },
-        .Some(.Other) => fail Stop { msg: "$name is not an ordinary file" },
-    }
-    let place = place_for(path, args.place, s.entries, home)?
-    let dest = std.path.join(s.at.repo, place.file)
-    if std.sys.Fs.exists(dest)? { fail Stop { msg: "the repository already has ${place.file}" } }
-    if is_ignored(s.at.repo, place.file)? { fail Stop { msg: "the repository's .gitignore covers ${place.file}, so it would never be saved" } }
-    check_secrets(path, args.allow_secrets, home)?
-    let text = if place.needs_entry { with_entry(s.config_text, place.file, name) } else { s.config_text.clone() }
-    // Check that the result still makes sense before touching anything.
-    let files: Vec<str> = [place.file.clone()]
-    for w in s.wanted { if !w.whole { files.push(std.path.relative(s.at.repo, w.source)) } }
-    for e in s.entries { if e.whole { files.push(e.from.clone()) } }
-    let after = expand(parse_config(text, home)?, files, s.at.repo)?
-    let lands = false
-    for w in after { if w.target == path { lands = true } }
-    if !lands { fail Stop { msg: "dots.toml would link ${place.file} somewhere other than $name. Pass --as to put it elsewhere" } }
-
-    move_in(path, dest)?
-    if place.needs_entry {
-        std.sys.write_text(std.sys.Fs.resolve(s.config_path)?, text) catch {
-            std.sys.IoError { kind, path: at } => {
-                std.sys.Fs.remove(path)?
-                std.sys.Fs.rename(dest, path)?
-                fail std.sys.IoError { kind, path: at }
-            }
-        }
-    }
-    let record = s.record.clone()
-    record.push(path)
-    write_record(record, s.at)?
-    say("Moved $name to ${place.file} and linked it back.")
-    0
-}
-
-priv fn ask(question: str) -> str needs { std.sys.Stdio } {
-    let _ = std.sys.Stdio.write_out_or_broken_pipe(question) ?? false
-    let reader = std.io.StdinLineReader.new(std.io.Options.default())
-    let line = reader.next_line() catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None
-    }
-    match line { .Some(l) => std.text.lower(l.trim()), .None => "" }
-}
-
-priv fn print_diff(w: Wanted) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let live = std.sys.Fs.read(w.target)?
-    let saved = std.sys.Fs.read(w.source)?
-    if std.bytes.find_byte(live, 0, live.len(), 0) < live.len() || std.bytes.find_byte(saved, 0, saved.len(), 0) < saved.len() {
-        say("These are binary files, so there is no diff to show.")
-        return
-    }
-    say(std.text.from_utf8_lossy(diff.format_unified(saved, live, "repository", "live", 3).view_of()).trim_end())
-}
-
-priv fn fix(s: Setup, args: FixArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
-    let home = s.at.home.clone()
-    let path = full_path(args.file, home)?
-    let name = tilde(path, home)
-    if args.keep is .Some(k) && k != "live" && k != "repo" { fail Stop { msg: "--keep takes 'live' or 'repo', not '$k'" } }
-    let found: Option<Wanted> = .None
-    for w in s.wanted { if w.target == path { found = .Some(w.clone()) } }
-    let .Some(w) = found else { fail Stop { msg: "dots.toml doesn't link anything at $name" } }
-    let can_keep_live = false
-    match inspect(w, s.at)? {
-        .Linked => { say("$name is already linked."); return 0 },
-        .Missing | .Moved | .Same | .OldFolder => {
-            say("$name has nothing to decide. Run 'dots apply'.")
-            return 0
-        },
-        .Blocked { why } => fail Stop { msg: "$name: $why" },
-        .Folder => {
-            if !w.whole { fail Stop { msg: "$name is a folder where a file should be linked. Move it out of the way" } }
-            say("$name is a real folder. Keeping the repository's version moves this one to a backup.")
-        },
-        .Foreign { to } => say("$name links to ${tilde(to, home)}."),
-        .Replaced => {
-            can_keep_live = true
-            print_diff(w)?
-        },
-    }
-    let keep = args.keep ?? ""
-    if keep.is_empty() {
-        if !std.sys.Stdio.is_tty(0) { fail Stop { msg: "run it again with --keep live or --keep repo" } }
-        let answer = ask(if can_keep_live { "Keep the [l]ive version, the [r]epository version, or [q]uit? " } else { "Link it to the [r]epository version, or [q]uit? " })
-        keep = if answer == "l" || answer == "live" { "live" } else if answer == "r" || answer == "repo" { "repo" } else { "" }
-        if keep.is_empty() { say("Nothing was changed."); return 1 }
-    }
-    let kept = ""
-    if keep == "live" {
-        if !can_keep_live { fail Stop { msg: "only the repository's version can be kept for $name" } }
-        check_secrets(path, args.allow_secrets, home)?
-        kept = keep_live(w, s.at, stamp())?
-    } else {
-        kept = back_up_and_link(w.source, w.target, s.at, stamp())?
-    }
-    let record = s.record.clone()
-    record.push(path)
-    write_record(record, s.at)?
-    say("Linked $name. The ${if keep == "live" { "repository's old" } else { "live" }} version is at ${tilde(kept, home)}")
-    0
-}
-
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+    provide { std.sys.Host } {
         let verb = cli.parse_versioned<Verb>("dots", VERSION, std.os.args()) catch { e => return cli.report(e) }
         try {
-            let s = load()?
-            match verb {
-                .Status => status(s)?,
-                .Apply(args) => apply(s, args)?,
-                .Add(args) => add(s, args)?,
-                .Fix(args) => fix(s, args)?,
-            }
+            let (at, wanted) = load()?
+            match verb { .Status => status(wanted, at)? }
         } catch {
             Stop { msg } => { std.sys.Stdio.eprintln("dots: $msg"); 2 },
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("dots: $path: ${kind.message()}"); 2 },

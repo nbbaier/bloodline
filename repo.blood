@@ -3,6 +3,8 @@ namespace dots
 
 priv fn git(repo: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command("git")
+    // Without this, `git status` may rewrite the index.
+    cmd.args.push("--no-optional-locks")
     cmd.args.push("-C")
     cmd.args.push(repo.clone())
     for a in args { cmd.args.push(a.clone()) }
@@ -27,13 +29,6 @@ pub fn repo_files(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } f
         files.push(f.clone())
     }
     files
-}
-
-pub fn is_ignored(repo: str, file: str) -> bool needs { std.sys.Process } fails { Stop } {
-    let out = std.sys.Process.run_status(git(repo, ["check-ignore", "-q", "--no-index", "--", file.clone()])) catch {
-        std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
-    }
-    out.status is .Code(c) && c == 0
 }
 
 @derive(Copy)

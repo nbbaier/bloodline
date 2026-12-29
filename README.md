@@ -1,8 +1,8 @@
 # dots
 
-Links the files in this repository into your home folder and tells you when a link goes wrong.
-Written in [Blood](https://github.com/anomalyco/blood). It replaces the linking half of `bin/dot`.
-The old scripts are untouched and still work.
+Checks that the files in this repository are linked into your home folder. It only reads and
+reports: nothing in it can make, change or remove a link. Written in
+[Blood](https://github.com/anomalyco/blood). `bin/dot` still does the linking.
 
 ## Build
 
@@ -15,34 +15,29 @@ blood build -o ~/.local/bin/dots
 
 ## Use
 
-| Command | What it does |
-| --- | --- |
-| `dots status` | Lists links that need attention, uncommitted changes and unpushed commits. Changes nothing. Exits 1 if a link is wrong |
-| `dots apply` | Makes missing links and removes leftover ones. `--dry-run` only prints the plan |
-| `dots add FILE` | Moves a real file into the repository and links it back. `--as PATH` picks where it goes |
-| `dots fix PATH` | When an app replaced a link with a real file: shows the diff and asks which version to keep |
+Run `dots status`. It lists links that need attention, then uncommitted changes and unpushed
+commits. It exits 0 when every link is right, 1 when one isn't, and 2 when it couldn't check.
 
-The first time, run `dots status`, then `dots apply --dry-run`, then `dots apply`.
+| Word | Meaning |
+| --- | --- |
+| missing | Nothing is there |
+| replaced | A real file or folder is there instead, often because an app saved over the link |
+| unlinked | A real file with the same content, or a folder of links that should be one link |
+| moved | A link to another place in the repository |
+| elsewhere | A link to somewhere outside the repository |
+| broken | A link to a file that is gone from the repository |
+| blocked | Something above the path is in the way |
+
+`dot link` makes missing links, but it overwrites real files with no backup. Before running it,
+check anything listed as replaced with the `diff` command that `dots` prints.
 
 `dots` looks for the repository at `$DOTFILES`, or `~/.dotfiles`.
 
 ## dots.toml
 
-`dots.toml`, at the top of the repository, says what goes where. A folder links each file inside
-it, or the folder itself with `whole = true`. The most specific `from` wins. Files that Git ignores
-are not linked.
-
-## What it won't do
-
-- Replace a file that differs from the repository's. `apply` stops before changing anything and
-  points you to `fix`.
-- Delete a file. Whatever `fix` replaces moves to `~/.local/state/dots/backups`. Nothing clears that
-  folder.
-- Remove a link it has no record of making. The record is `~/.local/state/dots/links`.
-- Link into `~/Library/Preferences`, where macOS breaks links.
-
-`add` and `fix` stop when a file looks like it holds a password or key. The check is rough, so don't
-rely on it.
+`dots.toml`, at the top of the repository, says what should go where. It should match what the
+scripts in `bin/` link. A folder covers each file inside it, or the folder itself with
+`whole = true`. The most specific `from` wins. Files that Git ignores are not checked.
 
 ## Test
 
