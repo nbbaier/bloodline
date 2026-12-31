@@ -18,6 +18,7 @@ blood build -o ~/.local/bin/bloodline
 ```sh
 bloodline status
 bloodline status --short    # or -s
+bloodline status --packages
 bloodline fix ~/.zshenv
 bloodline apply --dry-run    # or -n
 bloodline apply
@@ -56,6 +57,34 @@ format = '([\[dotfiles: $output\]](red) )'
 | blocked | Something above the path is in the way |
 
 Where a link needs a decision, `status` prints a `bloodline fix` command you can paste into a shell.
+
+### Package lists
+
+`status --packages` also compares each package list in `bloodline.toml` with what is installed. A package
+list is a file in the repository naming the packages that should be installed with one tool, one per
+line, and `command` prints what is installed now:
+
+```toml
+[[packages]]
+file = "packages/uvfile"
+command = "uv tool list | grep -v '^-' | cut -d' ' -f1"
+```
+
+The command runs with `bash` and `pipefail`, from the repository root. The lists are compared as sets of
+lines: blank lines, `#` comments, trailing whitespace and the order of lines don't count, and no tool's
+format is understood, so a line that changed is one package not saved and one not installed. A package
+that is installed but not in the list is **not saved**; one that is in the list but not installed is
+**not installed**. A list whose file doesn't exist yet counts as empty, so every installed package is
+not saved.
+
+If any part of a command fails, that list couldn't be checked: `status` says so with the exit code and
+the last line of error output, shows no drift for it and still checks the other lists. A missing tool
+never looks like uninstalled packages. Commands are not timed out, so a command that hangs will keep
+`status --packages` waiting. Plain `status` never runs these commands, which can be slow. `--packages`
+can't be used with `--short`, and `--packages` without any `[[packages]]` entries is an error.
+
+`status --packages` exits 2 if any list couldn't be checked, even when there is also drift, and 1 for
+drift. It changes nothing.
 
 ### Fix
 
@@ -137,6 +166,9 @@ whole = true
 
 A folder covers each file inside it, or the folder itself with `whole = true`. The most specific
 `from` wins. Files that Git ignores are not checked.
+
+A `[[packages]]` entry names a package list and the command that prints what is installed, as described
+in "Package lists" above. `file` follows the same rules as `from`.
 
 ## Test
 

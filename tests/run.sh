@@ -280,6 +280,75 @@ if [ "$(id -u)" != 0 ]; then
     chmod 755 "$S"
 fi
 
+# Package lists, in a repository of their own. A fake tool stands in for a package manager.
+P="$HOME/packages repo"
+git init -q "$P"
+printf 'a\n' > "$P/a"; mkdir "$P/packages"
+printf 'a\nb\nruff\n' > "$P/packages/tools"; printf '# tools\n\nb \na\n' > "$P/packages/same"; printf 'zeta\n' > "$P/packages/broken"
+printf '[[link]]\nfrom = "a"\nto = "~/pkg-a"\n' > "$P/bloodline.toml"
+git -C "$P" add -A && git -C "$P" -c user.name=t -c user.email=t@example.com commit -qm start
+ln -s "$P/a" "$HOME/pkg-a"
+printf '#!/bin/sh\nprintf -- "- fakepm 1.0\\na 2\\nb 1\\ndatasette 3\\ncursor-usage 1\\n"\n' > "$top/bin/fakepm"; chmod +x "$top/bin/fakepm"
+export DOTFILES="$P"
+run status --packages; ok '--packages without a [[packages]] entry is an error' '[ $rc = 2 ] && [[ $out == *"no [[packages]] entries"* ]]'
+printf '[[packages]]\ncommand = "fakepm list"\n' >> "$P/bloodline.toml"
+run status; ok 'a package list without a file is a config error, even for plain status' '[ $rc = 2 ] && [[ $out == *"a [[packages]] entry has no"* ]]'
+printf '[[link]]\nfrom = "a"\nto = "~/pkg-a"\n[[packages]]\nfile = "/etc/passwd"\ncommand = "fakepm list"\n' > "$P/bloodline.toml"
+run apply; ok 'a package list outside the repository is a config error' '[ $rc = 2 ] && [[ $out == *"inside the repository"* ]]'
+printf '[[link]]\nfrom = "a"\nto = "~/pkg-a"\n[[packages]]\nfile = "packages/dup"\ncommand = "printf a"\n[[packages]]\nfile = "./packages/dup"\ncommand = "printf b"\n' > "$P/bloodline.toml"
+run status; ok 'two [[packages]] entries with the same file are a config error' '[ $rc = 2 ] && [[ $out == *"both use"* ]]'
+printf '[[link]]\nfrom = "a"\nto = "~/pkg-a"\n[[packages]]\nfile = "packages/never"\ncommand = "touch plain-status-ran"\n' > "$P/bloodline.toml"
+before=$(tree)
+run status; ok 'plain status runs no package command' '[ $rc = 0 ] && [ ! -e "$P/plain-status-ran" ] && [ "$before" = "$(tree)" ]'
+run status --short --packages; ok '--short and --packages together is an error and runs no command' '[ $rc = 2 ] && [ ! -e "$P/plain-status-ran" ] && [[ $out == *"--short and --packages"* ]]'
+run status --packages; ok 'the same command runs with --packages' '[ -e "$P/plain-status-ran" ]'
+rm "$P/plain-status-ran"
+cat > "$P/bloodline.toml" <<'T'
+[[link]]
+from = "a"
+to = "~/pkg-a"
+[[packages]]
+file = "packages/tools"
+command = "fakepm list | grep -v '^-' | cut -d' ' -f1"
+[[packages]]
+file = "packages/same"
+command = "printf 'b\na\n'"
+[[packages]]
+file = "packages/broken"
+command = "false | printf 'alpha\n'"
+[[packages]]
+file = "packages/missing"
+command = "printf 'x\ny\n'"
+[[packages]]
+file = "packages/absent"
+command = "no-such-package-tool list"
+T
+index=$(cksum "$P/.git/index"); before=$(tree)
+run status --packages
+ok 'drift is listed under its list in both directions, with counts' '[[ $out == *"packages/tools: 2 not saved, 1 not installed"* && $out == *"  not saved      cursor-usage"* && $out == *"  not saved      datasette"* && $out == *"  not installed  ruff"* ]]'
+ok 'a list differing only in order, blank lines, comments or trailing whitespace matches' '[[ $out != *"packages/same"* ]]'
+ok 'a failing first pipeline stage is couldn'"'"'t check, with no drift' '[[ $out == *"packages/broken: couldn'"'"'t check (exit 1)"* && $out != *alpha* && $out != *zeta* ]]'
+ok 'a missing tool is couldn'"'"'t check, never uninstalled packages' '[[ $out == *"packages/absent: couldn'"'"'t check (exit 127"*"command not found)"* ]]'
+ok 'a list without a file reports everything installed as not saved and says so' '[[ $out == *"packages/missing: 2 not saved (the file doesn'"'"'t exist yet)"* && $out == *"  not saved      x"* && $out == *"  not saved      y"* ]]'
+ok 'the other lists are still checked and counted, and the exit code is 2' '[[ $out == *"1 of 5 package lists match"* ]] && [ $rc = 2 ]'
+ok 'status --packages writes nothing, including the git index' '[ "$before" = "$(tree)" ] && [ "$index" = "$(cksum "$P/.git/index")" ]'
+cat > "$P/bloodline.toml" <<'T'
+[[link]]
+from = "a"
+to = "~/pkg-a"
+[[packages]]
+file = "packages/tools"
+command = "fakepm list | grep -v '^-' | cut -d' ' -f1"
+[[packages]]
+file = "packages/same"
+command = "printf 'b\na\n'"
+T
+printf 'a\nb\n' > "$P/packages/tools"
+run status --packages; ok 'drift with nothing that couldn'"'"'t be checked exits 1' '[ $rc = 1 ] && [[ $out == *"packages/tools: 2 not saved"* && $out != *"not installed"* && $out == *"1 of 2 package lists match"* ]]'
+printf 'a\nb\ndatasette\ncursor-usage\n' > "$P/packages/tools"
+run status --packages; ok 'with links and lists all matching, status --packages exits 0' '[ $rc = 0 ] && [[ $out == *"All 1 link is in place"* && $out == *"All 2 package lists match"* ]]'
+unset DOTFILES
+
 printf 'nonsense' >> "$R/bloodline.toml"; before=$(tree)
 run status; ok 'a broken config stops everything' '[ $rc = 2 ] && [[ $out == *"bloodline.toml line"* ]] && [ "$before" = "$(tree)" ]'
 run apply; ok 'apply rejects an invalid config before changing anything' '[ $rc = 2 ] && [[ $out == *"bloodline.toml line"* ]] && [ "$before" = "$(tree)" ]'

@@ -4,13 +4,14 @@ namespace bloodline
 priv const VERSION: str = "bloodline 0.1.0"
 
 @derive(cli.Command, Copy)
-priv struct ApplyArgs {
-    @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
+priv struct StatusArgs {
+    @cli.Command(short: "s", help: "One line of counts for a shell prompt, nothing when all is well") short: bool,
+    @cli.Command(help: "Also compare each package list in bloodline.toml with what is installed") packages: bool,
 }
 
 @derive(cli.Command, Copy)
-priv struct StatusArgs {
-    @cli.Command(short: "s", help: "One line of counts for a shell prompt, nothing when all is well") short: bool,
+priv struct ApplyArgs {
+    @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
 }
 
 @derive(cli.Command)
@@ -32,20 +33,20 @@ priv fn say(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out
 
 priv fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
-/// Where things are, and every link `bloodline.toml` asks for.
-priv fn load() -> (Places, Vec<Wanted>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
+/// Where things are, every link `bloodline.toml` asks for, and its package lists.
+priv fn load() -> (Places, Vec<Wanted>, Vec<PackageList>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
     let .Some(raw_home) = std.sys.Env.var_non_empty("HOME") else { fail Stop { msg: "HOME is not set" } }
     let home = std.path.normalize(raw_home)
     let repo = std.path.normalize(std.sys.Env.var_non_empty("DOTFILES") ?? std.path.join(home, ".dotfiles"))
     if !std.path.is_abs(home) || !std.path.is_abs(repo) { fail Stop { msg: "HOME and DOTFILES must be full paths" } }
     let config = std.path.join(repo, "bloodline.toml")
     if !std.sys.Fs.exists(config)? { fail Stop { msg: "there is no $config. Set DOTFILES if your repository is elsewhere" } }
-    let entries = parse_config(std.sys.Fs.read_text(config)?, home)?
-    let wanted = expand(entries, repo_files(repo)?, repo)?
+    let parsed = parse_config(std.sys.Fs.read_text(config)?, home)?
+    let wanted = expand(parsed.links, repo_files(repo)?, repo)?
     let state_home = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
     if !std.path.is_abs(state_home) { fail Stop { msg: "XDG_STATE_HOME must be a full path" } }
     let state = std.path.join(std.path.normalize(state_home), "bloodline")
-    (Places { repo_real: std.sys.Fs.resolve(repo)?, home, repo, state }, wanted)
+    (Places { repo_real: std.sys.Fs.resolve(repo)?, home, repo, state }, wanted, parsed.packages)
 }
 
 priv fn stamp() -> str needs { std.sys.Clock } {
@@ -110,12 +111,15 @@ priv fn short_line(plan: Plan, at: Places) -> str needs { std.sys.Process } fail
     std.text.join(parts, ", ")
 }
 
-priv fn status(plan: Plan, at: Places, short: bool) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { Stop } {
-    if short {
+/// 2 when something couldn't be checked, 1 when a link or package list needs attention, else 0.
+priv fn status(plan: Plan, at: Places, lists: Vec<PackageList>, args: StatusArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    if args.short && args.packages { fail Stop { msg: "--short and --packages can't be used together" } }
+    if args.short {
         let line = short_line(plan, at)?
         if !line.is_empty() { say(line) }
         return 0
     }
+    if args.packages && lists.is_empty() { fail Stop { msg: "bloodline.toml has no [[packages]] entries for --packages to check" } }
     let good = print_plan(plan, at.home)
     let clean = plan.is_clean()
     let total = count(plan.items.len(), "link is", "links are")
@@ -123,13 +127,14 @@ priv fn status(plan: Plan, at: Places, short: bool) -> u8 needs { std.sys.Stdio,
     if plan.conflicts() == 0 && (good < plan.items.len() || !plan.leftovers.is_empty()) {
         say("Run 'bloodline apply' to make or remove links.")
     }
+    let packages = if args.packages { check_lists(lists, at) } else { 0 }
     let u = unsaved(at.repo)?
     if u.changed > 0 { say("${count(u.changed, "uncommitted change", "uncommitted changes")} in ${tilde(at.repo, at.home)}") }
     match u.unpushed {
         .Some(n) => if n > 0 { say("${count(n, "commit", "commits")} not pushed") },
         .None => say("This branch follows no remote branch, so bloodline can't tell what is pushed."),
     }
-    if clean { 0 } else { 1 }
+    if packages == 2 { 2 } else if packages == 1 || !clean { 1 } else { 0 }
 }
 
 priv fn apply(plan: Plan, record: Vec<str>, at: Places, args: ApplyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
@@ -223,7 +228,7 @@ priv fn fix(plan: Plan, record: Vec<str>, at: Places, args: FixArgs) -> u8 needs
     }
     // The config or Git's list of files may have changed while the question was open.
     if args.keep.is_none() {
-        let (now, wanted) = load()?
+        let (now, wanted, _) = load()?
         if now.repo_real != at.repo_real || !wanted.contains(w) {
             fail Stop { msg: "the link for $name changed while bloodline was running. Run it again" }
         }
@@ -237,15 +242,18 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys } {
         let verb = cli.parse_versioned<Verb>("bloodline", VERSION, std.os.args()) catch { e => return cli.report(e) }
         let short = match verb {
-            .Status(args) => args.short,
+            .Status(args) => args.short && !args.packages,
             _ => false,
         }
         try {
-            let (at, wanted) = load()?
+            if verb is .Status(args) && args.short && args.packages {
+                fail Stop { msg: "--short and --packages can't be used together" }
+            }
+            let (at, wanted, lists) = load()?
             let record = read_record(at)?
             let plan = make_plan(wanted, record, at)?
             match verb {
-                .Status(_) => status(plan, at, short)?,
+                .Status(args) => status(plan, at, lists, args)?,
                 .Apply(args) => apply(plan, record, at, args)?,
                 .Fix(args) => fix(plan, record, at, args)?,
             }
