@@ -67,6 +67,9 @@ pub fn parse_config(text: str, home: str) -> Vec<Entry> fails { Stop } {
         if is_preferences(to, home) {
             fail Stop { msg: "bloodline.toml: macOS breaks links in ~/Library/Preferences. Use 'defaults' for '$raw_to'" }
         }
+        if item.get("whole").is_some() && item.get_bool("whole").is_none() {
+            fail Stop { msg: "bloodline.toml: 'whole' must be true or false for '$raw_from'" }
+        }
         entries.push(Entry { from, to, whole: item.get_bool("whole") ?? false })
     }
     if entries.is_empty() { fail Stop { msg: "bloodline.toml has no [[link]] entries" } }
@@ -98,17 +101,22 @@ pub fn expand(entries: Vec<Entry>, files: Vec<str>, repo: str) -> Vec<Wanted> fa
         if e.whole { wanted.push(Wanted { source: std.path.join(repo, e.from), target: e.to.clone(), whole: true }) }
     }
     wanted.sort_by_key { w => w.target.clone() }
-    for i in 1..wanted.len() {
-        if wanted[i].target == wanted[i - 1].target {
-            fail Stop { msg: "bloodline.toml: two files both want to be linked at '${wanted[i].target}'" }
-        }
-    }
+    let targets: Set<str> = Set.new()
     for w in wanted {
-        if !w.whole { continue }
-        for other in wanted {
-            if is_under(other.target, w.target) {
-                fail Stop { msg: "bloodline.toml: '${other.target}' is inside '${w.target}', which is linked as a whole folder" }
+        // A newline would split one path into multiple entries in the link record.
+        if w.target.contains("\n") || w.target.contains("\u{0}") {
+            fail Stop { msg: "bloodline.toml: a link path contains a newline or null byte" }
+        }
+        if !targets.insert(w.target.clone()) {
+            fail Stop { msg: "bloodline.toml: two files both want to be linked at '${w.target}'" }
+        }
+        // A parent sorts before its children. Making it a link would redirect later writes.
+        let dir = std.path.parent(w.target) ?? "/"
+        while dir != "/" {
+            if targets.contains(dir) {
+                fail Stop { msg: "bloodline.toml: '${w.target}' is inside another link at '$dir'" }
             }
+            dir = std.path.parent(dir) ?? "/"
         }
     }
     wanted

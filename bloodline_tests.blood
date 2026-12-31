@@ -1,6 +1,6 @@
 namespace bloodline
 
-priv fn places() -> Places { Places { home: "/h", repo: "/h/.dotfiles", repo_real: "/h/.dotfiles" } }
+priv fn places() -> Places { Places { home: "/h", repo: "/h/.dotfiles", repo_real: "/h/.dotfiles", state: "/h/.local/state/bloodline" } }
 
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
@@ -27,9 +27,15 @@ test "a bad config is refused rather than read as fewer links" {
     assert why("[[link]]\nfrom = 'a'\n").contains("no 'to'")
     assert why("[[link]]\nfrom = '../a'\nto = '~/a'\n").contains("inside the repository")
     assert why("[[link]]\nfrom = 'a'\nto = 'a'\n").contains("must start with")
+    assert why("[[link]]\nfrom = 'a'\nto = '~/a'\nwhole = 'false'\n").contains("true or false")
     assert why("[[link]]\nfrom = 'a'\nto = '~/Library/Preferences/x.plist'\n").contains("defaults")
     let missing = try { let _ = expand(parse_config(CONFIG, "/h")?, ["config/a"], "/r")?; "" } catch { Stop { msg } => msg }
     assert missing.contains("no files at 'config/kar'")
+    let entries: Vec<Entry> = [Entry { from: "a", to: "/h/a" }, Entry { from: "b", to: "/h/a/b" }]
+    let nested = try { let _ = expand(entries, ["a", "b"], "/r")?; "" } catch { Stop { msg } => msg }
+    assert nested.contains("inside another link")
+    let split = try { let _ = expand([Entry { from: "a", to: "/h" }], ["a/x\n/h/y"], "/r")?; "" } catch { Stop { msg } => msg }
+    assert split.contains("newline")
 }
 
 test "every state is told apart" {
@@ -61,7 +67,7 @@ test "every state is told apart" {
     }
 }
 
-test "a target reached through a linked folder is told apart from a real file" {
+test "a target reached through a linked folder is never replaced" {
     provide { std.sys.MemFs } {
         let at = places()
         put("/h/.dotfiles/config/git/config", "x")?
@@ -69,8 +75,58 @@ test "a target reached through a linked folder is told apart from a real file" {
         std.sys.Fs.symlink("/h/.dotfiles/config/git", "/h/.config/git")?
         let w = Wanted { source: "/h/.dotfiles/config/git/config", target: "/h/.config/git/config" }
         assert inspect(w, at)? == .Linked
+        put_right(w, at, "s")?
+        assert std.sys.Fs.lstat("/h/.dotfiles/config/git/config")?.kind is .File
         let other = Wanted { source: "/h/.dotfiles/other", target: "/h/.config/git/config" }
         assert inspect(other, at)? is .Blocked { .. }
+        let nested = Wanted { source: w.source.clone(), target: "/h/.config/git/missing/config" }
+        assert inspect(nested, at)? is .Blocked { .. }
+    }
+}
+
+test "the record cannot overlap a wanted link or be redirected into the repository" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/f", "one")?
+        let w = Wanted { source: "/h/.dotfiles/f", target: "${at.state}/links" }
+        assert inspect(w, at)? is .Blocked { .. }
+        std.sys.Fs.symlink(at.repo, "/h/.local")?
+        let refused = try { let _ = read_record(at)?; false } catch { Stop { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "apply links, removes only its own leftovers, and records what it made" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/config/f", "one")?
+        std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.mine")?
+        std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.stray")?
+        std.sys.Fs.symlink("/other", "/h/.theirs")?
+        put("/h/.real", "keep me")?
+        let wanted: Vec<Wanted> = [Wanted { source: "/h/.dotfiles/config/f", target: "/h/.f" }]
+        let record: Vec<str> = ["/h/.mine", "/h/.theirs", "/h/.real"]
+        let plan = make_plan(wanted, record, at)?
+        assert plan.leftovers == ["/h/.mine"]
+        assert plan.strays == ["/h/.stray"]
+        carry_out(plan, record, at, "s")?
+        assert !std.sys.Fs.exists("/h/.mine")?
+        assert std.sys.Fs.exists("/h/.stray")? && std.sys.Fs.exists("/h/.theirs")?
+        assert std.sys.Fs.read_text("/h/.real")? == "keep me"
+        assert std.sys.Fs.read_link("/h/.f")? == "/h/.dotfiles/config/f"
+        // A recorded link pointing elsewhere, such as into another repository, stays recorded.
+        assert read_record(at)? == ["/h/.f", "/h/.theirs"]
+    }
+}
+
+test "a backup never overwrites an earlier one" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.f", "1")?
+        let a = set_aside("/h/.f", at, "s")?
+        put("/h/.f", "2")?
+        let b = set_aside("/h/.f", at, "s")?
+        assert a != b && std.sys.Fs.read_text(a)? == "1" && std.sys.Fs.read_text(b)? == "2"
     }
 }
 
@@ -84,6 +140,9 @@ test "a folder of links can become one link, a folder with real files can't" {
         assert inspect(w, at)? == .OldFolder
         put("/h/.config/kar/backup.json", "mine")?
         assert inspect(w, at)? == .Folder
+        std.sys.Fs.remove("/h/.config/kar/backup.json")?
+        put_right(w, at, "s")?
+        assert inspect(w, at)? == .Linked
     }
 }
 
@@ -95,9 +154,113 @@ test "broken links into the repository are reported, other broken links aren't" 
         std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.stray")?
         std.sys.Fs.symlink("/other", "/h/.theirs")?
         let wanted: Vec<Wanted> = [Wanted { source: "/h/.dotfiles/config/f", target: "/h/.f" }]
-        let plan = make_plan(wanted, at)?
+        let plan = make_plan(wanted, [], at)?
         assert plan.strays == ["/h/.stray"] && !plan.is_clean()
         std.sys.Fs.remove("/h/.stray")?
-        assert make_plan(wanted, at)?.is_clean()
+        assert make_plan(wanted, [], at)?.is_clean()
+    }
+}
+
+test "a new conflict stops apply and the record survives for a retry" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/f", "one")?
+        let a = Wanted { source: "/h/.dotfiles/f", target: "/h/a" }
+        let b = Wanted { source: "/h/.dotfiles/f", target: "/h/b" }
+        let c = Wanted { source: "/h/.dotfiles/f", target: "/h/c" }
+        std.sys.Fs.symlink(c.source, c.target)?
+        put(b.target, "one")?
+        let wanted: Vec<Wanted> = [a.clone(), b.clone(), c.clone()]
+        let plan = make_plan(wanted, [], at)?
+        assert plan.conflicts() == 0
+        put(b.target, "changed")?
+        let stopped = try { carry_out(plan, [], at, "s")?; false } catch { Stop { .. } => true, _ => ? }
+        assert stopped && std.sys.Fs.read_text(b.target)? == "changed"
+        assert inspect(a, at)? == .Linked
+        assert read_record(at)? == ["/h/a", "/h/c"]
+        put(b.target, "one")?
+        let record = read_record(at)?
+        carry_out(make_plan(wanted, record, at)?, record, at, "s")?
+        assert read_record(at)? == ["/h/a", "/h/b", "/h/c"]
+        assert inspect(b, at)? == .Linked
+    }
+}
+
+test "a leftover redirected after planning and an unrelated temporary link are left alone" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/f", "one")?
+        std.sys.Fs.symlink("/h/.dotfiles/f", "/h/old")?
+        std.sys.Fs.symlink("/elsewhere", "/h/f.bloodline-tmp")?
+        std.sys.Fs.symlink("/h/.dotfiles/old", "/h/f")?
+        let record: Vec<str> = ["/h/old"]
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        let plan = make_plan([w.clone()], record, at)?
+        assert plan.leftovers == record
+        std.sys.Fs.remove("/h/old")?
+        std.sys.Fs.symlink("/elsewhere", "/h/old")?
+        carry_out(plan, record, at, "s")?
+        assert std.sys.Fs.read_link("/h/old")? == "/elsewhere"
+        assert std.sys.Fs.read_link("/h/f.bloodline-tmp")? == "/elsewhere"
+        assert inspect(w, at)? == .Linked
+        assert read_record(at)? == ["/h/f", "/h/old"]
+    }
+}
+
+test "leftovers don't count as conflicts, and only the folders they empty are removed" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        // A folder of leftover links where a file should now be linked.
+        put("/h/.dotfiles/c/a", "file now")?
+        std.sys.Fs.make_dir_all("/h/c/a/deeper")?
+        std.sys.Fs.symlink("/h/.dotfiles/c/a/b", "/h/c/a/b")?
+        std.sys.Fs.symlink("/h/.dotfiles/c/a/deeper/leaf", "/h/c/a/deeper/leaf")?
+        let file = Wanted { source: "/h/.dotfiles/c/a", target: "/h/c/a" }
+        let record: Vec<str> = ["/h/c/a/b", "/h/c/a/deeper/leaf"]
+        std.sys.Fs.make_dir_all("/h/c/a/deeper/empty")?
+        assert make_plan([file.clone()], record, at)?.items[0].state == .Folder
+        std.sys.Fs.remove("/h/c/a/deeper/empty")?
+        let plan = make_plan([file.clone()], record, at)?
+        assert plan.items[0].state == .Emptied && plan.conflicts() == 0
+        carry_out(plan, record, at, "s")?
+        assert inspect(file, at)? == .Linked && read_record(at)? == ["/h/c/a"]
+        // A whole-folder link whose folder was renamed, now linked file by file.
+        put("/h/.dotfiles/new/k", "k")?
+        std.sys.Fs.symlink("/h/.dotfiles/kar", "/h/kar")?
+        let each = Wanted { source: "/h/.dotfiles/new/k", target: "/h/kar/k" }
+        let plan = make_plan([each.clone()], ["/h/kar"], at)?
+        assert plan.items[0].state == .Missing && plan.leftovers == ["/h/kar"]
+        carry_out(plan, ["/h/kar"], at, "s")?
+        assert inspect(each, at)? == .Linked && read_record(at)? == ["/h/kar/k"]
+    }
+}
+
+priv fn refuse(_s: str, t: str) -> Result<(), std.sys.IoError> { .Err(std.sys.IoError { kind: .Denied, path: t.clone() }) }
+
+test "a backup is put back when the link can't be made or the file changed" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/f", "one")?
+        put("/h/d/x", "mine")?
+        let failed = try { back_up_and_link("/h/.dotfiles/d", "/h/d", at, "s", false) { s, t => refuse(s, t) }?; false } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert failed && std.sys.Fs.read_text("/h/d/x")? == "mine"
+        // A save between the last check and the move: the file goes back untouched.
+        put("/h/f", "saved")?
+        let stopped = try { back_up_and_link("/h/.dotfiles/f", "/h/f", at, "s", true) { s, t => make_link(s, t) }?; false } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert stopped && std.sys.Fs.read_text("/h/f")? == "saved" && !std.sys.Fs.exists("/h/.local/state/bloodline/backups/s/f")?
+        // Something new at the path is never overwritten by putting a backup back.
+        put("/h/.local/state/bloodline/backups/s/g", "old")?
+        put("/h/g", "new")?
+        assert !put_back("/h/.local/state/bloodline/backups/s/g", "/h/g")? && std.sys.Fs.read_text("/h/g")? == "new"
+        // A matching file is linked and its copy isn't kept.
+        put("/h/f", "one")?
+        back_up_and_link("/h/.dotfiles/f", "/h/f", at, "s", true) { s, t => make_link(s, t) }?
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f" && !std.sys.Fs.exists("/h/.local/state/bloodline/backups/s/f")?
     }
 }

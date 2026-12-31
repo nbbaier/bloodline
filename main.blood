@@ -1,12 +1,18 @@
-/// The command and what it prints.
+/// The commands and what they print.
 namespace bloodline
 
 priv const VERSION: str = "bloodline 0.1.0"
 
-/// Checks that the files in your dotfiles repository are linked into your home folder.
-@derive(cli.Command)
+@derive(cli.Command, Copy)
+priv struct ApplyArgs {
+    @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
+}
+
+/// Keeps the files in your dotfiles repository linked into your home folder.
+@derive(cli.Command, Copy)
 priv enum Verb {
     @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status,
+    @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out_or_broken_pipe("$text\n") ?? false }
@@ -23,7 +29,15 @@ priv fn load() -> (Places, Vec<Wanted>) needs { std.sys.Fs, std.sys.Env, std.sys
     if !std.sys.Fs.exists(config)? { fail Stop { msg: "there is no $config. Set DOTFILES if your repository is elsewhere" } }
     let entries = parse_config(std.sys.Fs.read_text(config)?, home)?
     let wanted = expand(entries, repo_files(repo)?, repo)?
-    (Places { repo_real: std.sys.Fs.resolve(repo)?, home, repo }, wanted)
+    let state_home = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
+    if !std.path.is_abs(state_home) { fail Stop { msg: "XDG_STATE_HOME must be a full path" } }
+    let state = std.path.join(std.path.normalize(state_home), "bloodline")
+    (Places { repo_real: std.sys.Fs.resolve(repo)?, home, repo, state }, wanted)
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%Y%m%d-%H%M%S")
 }
 
 /// `path` quoted for a shell.
@@ -37,7 +51,8 @@ priv fn describe(item: Item, home: str) -> str {
         .Missing => "missing    $path",
         .Moved => "moved      $path (links to another place in the repository)",
         .Same => "unlinked   $path (a real file, same content)",
-        .OldFolder => "unlinked   $path (a folder of links; the folder itself should be linked)",
+        .OldFolder => "unlinked   $path (apply will back up the folder of links and link the folder itself)",
+        .Emptied => "unlinked   $path (a real folder of leftover links: apply will remove them and link this)",
         .Replaced => "replaced   $path (a real file, different content)",
         .Folder => "replaced   $path (a real folder)",
         .Foreign { to } => "elsewhere  $path (links to ${tilde(to, home)})",
@@ -45,18 +60,27 @@ priv fn describe(item: Item, home: str) -> str {
     }
 }
 
-priv fn status(wanted: Vec<Wanted>, at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop, std.sys.IoError } {
-    let plan = make_plan(wanted, at)?
+/// Lists every path that needs attention and counts the links already in place.
+priv fn print_plan(plan: Plan, home: str) -> u64 needs { std.sys.Stdio } {
     let good: u64 = 0
     for item in plan.items {
         if item.state is .Linked { good += 1; continue }
-        say(describe(item, at.home))
+        say(describe(item, home))
         if item.state is .Replaced { say("           -> diff ${quoted(item.wanted.source)} ${quoted(item.wanted.target)}") }
     }
-    for path in plan.strays { say("broken     ${tilde(path, at.home)} (links to a file that is gone from the repository)") }
+    for path in plan.leftovers { say("leftover   ${tilde(path, home)} (apply will remove this link)") }
+    for path in plan.strays { say("broken     ${tilde(path, home)} (not in the record, left alone)") }
+    good
+}
+
+priv fn status(plan: Plan, at: Places) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { Stop } {
+    let good = print_plan(plan, at.home)
     let clean = plan.is_clean()
     let total = count(plan.items.len(), "link is", "links are")
     say(if clean { "All $total in place." } else { "\n$good of $total in place." })
+    if plan.conflicts() == 0 && (good < plan.items.len() || !plan.leftovers.is_empty()) {
+        say("Run 'bloodline apply' to make or remove links.")
+    }
     let u = unsaved(at.repo)?
     if u.changed > 0 { say("${count(u.changed, "uncommitted change", "uncommitted changes")} in ${tilde(at.repo, at.home)}") }
     match u.unpushed {
@@ -66,12 +90,34 @@ priv fn status(wanted: Vec<Wanted>, at: Places) -> u8 needs { std.sys.Fs, std.sy
     if clean { 0 } else { 1 }
 }
 
+priv fn apply(plan: Plan, record: Vec<str>, at: Places, args: ApplyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let good = print_plan(plan, at.home)
+    let stuck = plan.conflicts()
+    if stuck > 0 {
+        std.sys.Stdio.eprintln("bloodline: ${count(stuck, "path needs", "paths need")} a decision first, so nothing was changed")
+        return 1
+    }
+    let todo = plan.leftovers.len() + plan.items.len() - good
+    if args.dry_run {
+        say(if todo == 0 { "Nothing to change." } else { "Dry run: ${count(todo, "path", "paths")} would be put right. Nothing was changed." })
+        return 0
+    }
+    carry_out(plan, record, at, stamp())?
+    say(if todo == 0 { "All ${count(plan.items.len(), "link is", "links are")} in place." } else { "Put ${count(todo, "path", "paths")} right." })
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let verb = cli.parse_versioned<Verb>("bloodline", VERSION, std.os.args()) catch { e => return cli.report(e) }
         try {
             let (at, wanted) = load()?
-            match verb { .Status => status(wanted, at)? }
+            let record = read_record(at)?
+            let plan = make_plan(wanted, record, at)?
+            match verb {
+                .Status => status(plan, at)?,
+                .Apply(args) => apply(plan, record, at, args)?,
+            }
         } catch {
             Stop { msg } => { std.sys.Stdio.eprintln("bloodline: $msg"); 2 },
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodline: $path: ${kind.message()}"); 2 },

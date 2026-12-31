@@ -1,0 +1,204 @@
+/// Everything that changes files: making links, backups, and the record of links made.
+namespace bloodline
+
+/// Where the thing at `path` is kept when a link takes its place.
+priv fn backup_path(path: str, at: Places, stamp: str) -> str {
+    let rest = if is_under(path, at.home) { path[at.home.len() + 1..path.len()].clone() } else { path[1..path.len()].clone() }
+    "${at.state}/backups/$stamp/$rest"
+}
+
+/// Moves `path` into the backup folder and returns where it went. Backups are moved, never
+/// copied, so the state folder has to be on the same volume.
+pub fn set_aside(path: str, at: Places, stamp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let first = backup_path(path, at, stamp)
+    let to = first.clone()
+    let n: u64 = 2
+    while kind_at(to)?.is_some() {
+        to = "$first.$n"
+        n += 1
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+    std.sys.Fs.rename(path, to) catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .Other { code } && code == std.os.EXDEV {
+                remove_empty(std.path.parent(to) ?? "/", "${at.state}/backups")?
+                fail Stop { msg: "can't back up ${tilde(path, at.home)}: ${at.state} is on another volume. Set XDG_STATE_HOME to a folder on the same volume" }
+            }
+            fail std.sys.IoError { kind, path: p }
+        }
+    }
+    to
+}
+
+/// Puts a backup back where it came from, unless something new is there now.
+pub fn put_back(kept: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind_at(target)?.is_some() { return false }
+    std.sys.Fs.rename(kept, target)?
+    true
+}
+
+/// Removes `dir` and the folders above it while they are empty, stopping at `top`.
+priv fn remove_empty(dir: str, top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = dir.clone()
+    while is_under(d, top) && std.sys.Fs.list(d)?.is_empty() {
+        std.sys.Fs.remove(d)?
+        d = std.path.parent(d) ?? "/"
+    }
+}
+
+/// Makes `target` a link to `source`, replacing a link or file that is already there in one step.
+priv fn swap_link(source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let tmp = std.path.join(std.path.parent(target) ?? "/", ".bloodline-$pid-$nonce")
+    std.sys.Fs.symlink(source, tmp)?
+    std.sys.Fs.rename(tmp, target) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.remove(tmp)?
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+/// Moves what is at `target` to a backup and has `make` link `target` to `source`. If the link
+/// can't be made, the original is put back. With `same`, the backup must match `source`, or it is
+/// put back and nothing is linked; when it matches, the backup isn't kept.
+pub fn back_up_and_link(source: str, target: str, at: Places, stamp: str, same: bool, make: (str, str) -> Result<(), std.sys.IoError>) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let kept = set_aside(target, at, stamp)?
+    let differs = if same {
+        try { std.sys.Fs.read(kept)? != std.sys.Fs.read(source)? } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = put_back(kept, target)?
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    } else { false }
+    if differs {
+        let where = if put_back(kept, target)? { "" } else { " Its earlier content is in $kept." }
+        fail Stop { msg: "${tilde(target, at.home)} changed while bloodline was running, so it was left alone.$where Run it again" }
+    }
+    if make(source, target) is .Err(e) {
+        let _ = put_back(kept, target)?
+        fail e
+    }
+    if same {
+        std.sys.Fs.remove(kept)?
+        remove_empty(std.path.parent(kept) ?? "/", "${at.state}/backups")?
+    }
+}
+
+priv fn make_link(source: str, target: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.symlink(source, target)
+}
+
+/// Brings one link into line. Looks again first, so a file that changed since the plan was made is
+/// left alone.
+pub fn put_right(w: Wanted, at: Places, stamp: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    match inspect(w, at)? {
+        .Linked => {},
+        .Missing => {
+            std.sys.Fs.make_dir_all(std.path.parent(w.target) ?? "/")?
+            std.sys.Fs.symlink(w.source, w.target)?
+        },
+        .Moved => swap_link(w.source, w.target)?,
+        // A save between the check above and the move is caught by comparing the moved file.
+        .Same => back_up_and_link(w.source, w.target, at, stamp, true) { s, t => make_link(s, t) }?,
+        .OldFolder => back_up_and_link(w.source, w.target, at, stamp, false) { s, t => make_link(s, t) }?,
+        // Its leftover links and the folders they emptied are gone by now.
+        .Emptied => fail Stop { msg: "${tilde(w.target, at.home)} changed while bloodline was running. Run it again" },
+        .Replaced | .Folder | .Foreign { .. } | .Blocked { .. } =>
+            fail Stop { msg: "${tilde(w.target, at.home)} changed while bloodline was running. Run it again" },
+    }
+}
+
+/// Check a recorded leftover again before removing it. Then remove the folders above it that this
+/// emptied, up to a link that takes their place. If one of those folders can't be removed, the link
+/// goes back, so the folder still holds only leftovers and a second run can finish.
+priv fn remove_link(path: str, plan: Plan, at: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_inside_repo(path, at) || !points_into_repo(path, at)? { return }
+    let to = std.sys.Fs.read_link(path)?
+    std.sys.Fs.remove(path)?
+    for item in plan.items {
+        if item.state is .Emptied && is_under(path, item.wanted.target) {
+            remove_empty(std.path.parent(path) ?? "/", std.path.parent(item.wanted.target) ?? "/") catch {
+                std.sys.IoError { kind, path: p } => {
+                    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+                    std.sys.Fs.symlink(to, path)?
+                    fail std.sys.IoError { kind, path: p }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `path` is still a link, wherever it points.
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    kind_at(path)? is .Some(k) && k is .Symlink
+}
+
+priv const RECORD_NOTE: str = "# Links bloodline made or found in place, one per line."
+
+pub fn read_record(at: Places) -> Vec<str> needs { std.sys.Fs } fails { Stop, std.sys.IoError, std.Malformed } {
+    let path = "${at.state}/links"
+    if is_inside_repo(path, at) { fail Stop { msg: "the state folder must be outside the repository" } }
+    let .Some(kind) = kind_at(path)? else { return [] }
+    if !(kind is .File) { fail Stop { msg: "expected a regular file at $path" } }
+    let out: Vec<str> = []
+    for line in std.text.split(std.sys.Fs.read_text(path)?, "\n") {
+        if line.starts_with("/") { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn write_record(links: Vec<str>, at: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted = links.clone()
+    sorted.sort_by_key { l => l.clone() }
+    let text = "$RECORD_NOTE\n"
+    let last = ""
+    for l in sorted {
+        if l != last { text.push("$l\n") }
+        last = l.clone()
+    }
+    std.sys.write_text("${at.state}/links", text)?
+}
+
+/// Carries out `plan`, which must have no conflicts. The record is written even when a step fails,
+/// so a second run can pick up where this one stopped.
+pub fn carry_out(plan: Plan, record: Vec<str>, at: Places, stamp: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    std.sys.Fs.make_dir_all(at.state)?
+    let made: Vec<str> = []
+    try {
+        for path in plan.leftovers { remove_link(path, plan, at)? }
+        for item in plan.items {
+            put_right(item.wanted, at, stamp)?
+            made.push(item.wanted.target.clone())
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            save_progress(plan, record, made, at)?
+            fail std.sys.IoError { kind, path }
+        },
+        Stop { msg } => {
+            save_progress(plan, record, made, at)?
+            fail Stop { msg }
+        },
+    }
+    // Links pointing outside this repository, such as into another one, stay recorded.
+    for path in record {
+        if !is_inside_repo(path, at) && is_link(path)? && !points_into_repo(path, at)? { made.push(path.clone()) }
+    }
+    write_record(made, at)?
+}
+
+/// Include links found correct during planning even if we stopped before reaching them, and
+/// recorded links still there: leftovers not removed yet and links into other repositories.
+/// If a path has become unreadable, keep its last known state so we can still save progress.
+priv fn save_progress(plan: Plan, record: Vec<str>, made: Vec<str>, at: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let links = made.clone()
+    for path in record {
+        if !is_inside_repo(path, at) && (is_link(path) ?? true) { links.push(path.clone()) }
+    }
+    for item in plan.items {
+        if item.state is .Linked && (points_into_repo(item.wanted.target, at) ?? true) { links.push(item.wanted.target.clone()) }
+    }
+    write_record(links, at)?
+}
