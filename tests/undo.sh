@@ -231,6 +231,34 @@ ok 'sequence ids order runs independently of the clock' '[[ "$first" < "$second"
 run undo
 ok 'undo selects the later run across timezone changes' '[ $rc = 0 ] && [ ! -e "$HOME/b" ] && [ "$(readlink "$HOME/a")" = "$R/one" ]'
 
+# Deleting the counter must not reuse a number while an older log exists.
+new_case
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "one"
+to = "~/a"
+T
+run apply
+ok 'make a run before deleting its sequence counter' '[ $rc = 0 ]'
+first=$(find "$S/runs" -type f -name '*.json' | sort | tail -1)
+rm "$S/run-sequence"
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "one"
+to = "~/a"
+[[link]]
+from = "two"
+to = "~/b"
+T
+run apply
+ok 'recover sequence numbering from existing logs' '[ $rc = 0 ]'
+second=$(find "$S/runs" -type f -name '*.json' | sort | tail -1)
+first_number=$(basename "$first" | cut -d- -f1)
+second_number=$(basename "$second" | cut -d- -f1)
+ok 'recovered sequence is greater than the highest existing log' '[ "$second_number" -gt "$first_number" ]'
+run undo
+ok 'recovered sequence still selects the latest run' '[ $rc = 0 ] && [ ! -e "$HOME/b" ] && [ -L "$HOME/a" ]'
+
 # A latest run reversed by hand is discarded, not skipped in favour of an older run.
 new_case
 cat >"$R/bloodline.toml" <<'T'

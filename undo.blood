@@ -109,6 +109,12 @@ priv fn run_number(n: u64) -> str {
     text
 }
 
+priv fn log_sequence(name: str) -> u64 {
+    if !name.ends_with(".json") { return 0 }
+    let dash = name.find("-") catch { NotFound { .. } => return 0 }
+    std.num.parse_u64(name[0..dash]) ?? 0
+}
+
 /// Allocate the order independently of the clock, time zone and process id. Burning a number when
 /// a process stops is fine; reusing one is not. The lock also covers two concurrent invocations.
 priv fn next_sequence(at: Places) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
@@ -121,6 +127,13 @@ priv fn next_sequence(at: Places) -> u64 needs { std.sys.Fs } fails { std.sys.Io
             std.Malformed { .. } | std.Overflow { .. } => fail Stop { msg: "the run sequence at $path isn't valid" }
         }
     } else { 0 }
+    // Deleting the counter must not restart numbering while older logs still exist.
+    for entry in std.sys.Fs.list("${at.state}/runs")? {
+        if entry.kind is .File {
+            let n = log_sequence(entry.name)
+            if n > last { last = n }
+        }
+    }
     if last == std.u64.MAX { fail Stop { msg: "the run sequence at $path is exhausted" } }
     let next = last + 1
     std.sys.Fs.write(path, std.bytes.of_str("$next\n"))?

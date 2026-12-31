@@ -161,7 +161,9 @@ Before changing anything, `undo` checks every path from the run. If a file, link
 repository copy replaced by `fix --keep live` has changed since, it lists those paths, changes
 nothing and exits 1. It checks each path again before restoring it. If `undo` itself fails partway,
 resolve the problem and run `undo` again to finish the same run. Undoing a committed `fix --keep
-live` leaves the old content as an uncommitted change; it never changes Git history.
+live` leaves the old content as an uncommitted change; it never changes Git history. Journal appends
+survive process termination but are not synced after every step. A power loss can lose recent
+entries, leaving an interrupted run impossible to undo completely.
 
 A successful undo exits 0, as does finding nothing to undo. An error exits 2. Only `apply` and `fix`
 can be undone: when the latest change was made by `add`, `undo` points to `bloodline forget` and
