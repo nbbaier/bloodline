@@ -41,7 +41,7 @@ For a Starship prompt, a custom module that disappears when there is nothing to 
 [custom.bloodline]
 command = "bloodline status --short"
 when = true
-format = '([\[dotfiles: $output\]]($red) )'
+format = '([\[dotfiles: $output\]](red) )'
 ```
 
 | Word | Meaning |
