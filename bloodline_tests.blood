@@ -75,7 +75,8 @@ test "a target reached through a linked folder is never replaced" {
         std.sys.Fs.symlink("/h/.dotfiles/config/git", "/h/.config/git")?
         let w = Wanted { source: "/h/.dotfiles/config/git/config", target: "/h/.config/git/config" }
         assert inspect(w, at)? == .Linked
-        put_right(w, at, "s")?
+        let j = Journal.begin("apply", at, "s")?
+        put_right(w, at, "s", mut j)?
         assert std.sys.Fs.lstat("/h/.dotfiles/config/git/config")?.kind is .File
         let other = Wanted { source: "/h/.dotfiles/other", target: "/h/.config/git/config" }
         assert inspect(other, at)? is .Blocked { .. }
@@ -122,10 +123,11 @@ test "apply links, removes only its own leftovers, and records what it made" {
 test "a backup never overwrites an earlier one" {
     provide { std.sys.MemFs } {
         let at = places()
+        let j = Journal.begin("apply", at, "s")?
         put("/h/.f", "1")?
-        let a = set_aside("/h/.f", at, "s")?
+        let a = set_aside("/h/.f", at, "s", mut j)?
         put("/h/.f", "2")?
-        let b = set_aside("/h/.f", at, "s")?
+        let b = set_aside("/h/.f", at, "s", mut j)?
         assert a != b && std.sys.Fs.read_text(a)? == "1" && std.sys.Fs.read_text(b)? == "2"
     }
 }
@@ -141,7 +143,8 @@ test "a folder of links can become one link, a folder with real files can't" {
         put("/h/.config/kar/backup.json", "mine")?
         assert inspect(w, at)? == .Folder
         std.sys.Fs.remove("/h/.config/kar/backup.json")?
-        put_right(w, at, "s")?
+        let j = Journal.begin("apply", at, "s")?
+        put_right(w, at, "s", mut j)?
         assert inspect(w, at)? == .Linked
     }
 }
@@ -240,14 +243,15 @@ test "a backup is put back when the link can't be made or the file changed" {
         let at = places()
         put("/h/.dotfiles/f", "one")?
         put("/h/d/x", "mine")?
-        let failed = try { let _ = back_up_and_link("/h/d", at, "s") { _ => fail std.sys.IoError { kind: .Denied, path: "/h/d" } }?; false } catch {
+        let j = Journal.begin("apply", at, "s")?
+        let failed = try { let _ = back_up_and_link("/h/d", at, "s", mut j) { _, mut _log => fail std.sys.IoError { kind: .Denied, path: "/h/d" } }?; false } catch {
             std.sys.IoError { .. } => true,
             _ => ?,
         }
         assert failed && std.sys.Fs.read_text("/h/d/x")? == "mine"
         // A save between the last check and the move: the file goes back untouched.
         put("/h/f", "saved")?
-        let stopped = try { link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s")?; false } catch {
+        let stopped = try { link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s", mut j)?; false } catch {
             Stop { .. } => true,
             _ => ?,
         }
@@ -256,10 +260,10 @@ test "a backup is put back when the link can't be made or the file changed" {
         put("/h/.local/state/bloodline/backups/s/g", "old")?
         put("/h/g", "new")?
         assert !put_back("/h/.local/state/bloodline/backups/s/g", "/h/g")? && std.sys.Fs.read_text("/h/g")? == "new"
-        // A matching file is linked and its copy isn't kept.
+        // A matching file is linked and its backup is kept for undo.
         put("/h/f", "one")?
-        link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s")?
-        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f" && !std.sys.Fs.exists("/h/.local/state/bloodline/backups/s/f")?
+        link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s", mut j)?
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f" && std.sys.Fs.read_text("/h/.local/state/bloodline/backups/s/f")? == "one"
     }
 }
 
@@ -316,8 +320,9 @@ test "a new file during linking stays put and the error names the backup" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/f", "old")?
+        let j = Journal.begin("apply", at, "s")?
         let failed = try {
-            let _ = back_up_and_link("/h/f", at, "s") { kept =>
+            let _ = back_up_and_link("/h/f", at, "s", mut j) { kept, mut _log =>
                 put("/h/f", "new")?
                 std.sys.Fs.symlink("/h/.dotfiles/f", "/h/f")?
                 kept.clone()
@@ -355,8 +360,8 @@ test "fix restores both versions when linking fails and never overwrites a concu
             let warnings = std.sys.Stdio.Capture.stderr_text()?
             if save {
                 assert std.sys.Fs.read_text(w.source)? == "new repo" && std.sys.Fs.read_text(w.target)? == "new live"
-                let old = "${at.state}/backups/s/.dotfiles/f"
-                let live = "${at.state}/backups/s/f"
+                let old = "${at.state}/backups/s-0-0-000001/.dotfiles/f"
+                let live = "${at.state}/backups/s-0-0-000001/f"
                 assert warnings.contains(old) && warnings.contains(live)
                 assert std.sys.Fs.read_text(old)? == "repo" && std.sys.Fs.read_text(live)? == "live"
             } else {

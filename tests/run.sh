@@ -420,5 +420,6 @@ srun status --short
 sok 'status --short counts a submodule moved to a new commit' '[ $rc = 0 ] && [ "$out" = "1 uncommitted" ] && [ -z "$err" ]'
 rm -rf $homes
 
+if bash "$(dirname "$0")/undo.sh" "$bin"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

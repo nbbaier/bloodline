@@ -61,15 +61,15 @@ priv fn check_record(record: Vec<str>, at: Places) needs { std.sys.Fs } fails { 
     if current != record { fail changed("${at.state}/links") }
 }
 
-priv fn link_and_record(w: Wanted, record: Vec<str>, at: Places) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn link_and_record(w: Wanted, record: Vec<str>, at: Places, mut j: Journal) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, std.Malformed } {
     check_record(record, at)?
-    std.sys.Fs.symlink(w.source, w.target)?
+    j.symlink(w.source, w.target)?
     let link = std.sys.Fs.lstat(w.target)?
     if !(link.kind is .Symlink) || std.sys.Fs.read_link(w.target)? != w.source { fail changed(w.target) }
     errdefer remove_ours(w.target, link)
     let links = record.clone()
     links.push(w.target.clone())
-    write_record(links, at)?
+    write_record_logged(links, at, mut j)?
 }
 
 /// Stage just the bytes that passed the secrets check. Use the repository's mode even
@@ -100,12 +100,15 @@ priv fn undo_exchange(source: str, kept: str, staged: Version) needs { std.sys.F
 
 /// Exchange the prepared file with the resolved repository file in one step. The old
 /// file, including any uncommitted changes, lands directly at its final backup path.
-priv fn replace_source(w: Wanted, files: Review, live: str, kept: str, at: Places) -> Version needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn replace_source(w: Wanted, files: Review, live: str, kept: str, at: Places, mut j: Journal) -> Version needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    let staged_node = file_node(files.live.bytes, files.saved.stat.mode)
+    staged_node.data = "*"
+    j.note_create(kept, staged_node)?
     let staged = stage(kept, files)?
     errdefer remove_ours(kept, staged.stat)
     if !matches(live, files.live)? || version(kept)? != staged { fail changed(w.target) }
     check_source(w, files)?
-    std.sys.Fs.exchange(kept, files.source) catch {
+    j.exchange(files.source, kept) catch {
         std.sys.IoError { kind, path } => {
             if kind is .Other { code } && code == std.os.EXDEV { fail other_volume(files.source, at) }
             fail std.sys.IoError { kind, path }
@@ -114,37 +117,43 @@ priv fn replace_source(w: Wanted, files: Review, live: str, kept: str, at: Place
     staged
 }
 
-priv fn keep_live(w: Wanted, files: Review, live: str, record: Vec<str>, at: Places, stamp: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn keep_live(w: Wanted, files: Review, live: str, record: Vec<str>, at: Places, stamp: str, mut j: Journal) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, std.Malformed } {
     let kept = next_backup(files.source, at, stamp)?
-    let staged = replace_source(w, files, live, kept, at)?
+    let staged = replace_source(w, files, live, kept, at, mut j)?
     errdefer undo_exchange(files.source, kept, staged)
     if !matches(kept, files.saved)? || !matches(files.source, staged)? || std.sys.Fs.resolve(w.source)? != files.source {
         fail changed(w.source)
     }
     if !matches(live, files.live)? { fail changed(w.target) }
-    link_and_record(w, record, at)?
-    // An app could still have the old inode open. Keep any last-minute save.
-    if !(matches(live, files.live) ?? false) || (try std.sys.Fs.remove(live)).is_err() {
+    link_and_record(w, record, at, mut j)?
+    // The live backup is needed to undo this run. An app could still have the old inode open, so
+    // keep a last-minute save too rather than ever removing newer content.
+    if !(matches(live, files.live) ?? false) {
         std.sys.Stdio.eprintln("bloodline: the original live file was left at $live")
     }
     kept
 }
 
-pub fn repair(w: Wanted, files: Review, keep: bool, record: Vec<str>, at: Places, stamp: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+pub fn repair(w: Wanted, files: Review, keep: bool, record: Vec<str>, at: Places, stamp: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, std.Malformed } {
     if keep && (!(files.live.stat.kind is .File) || !(files.saved.stat.kind is .File) || !is_under(files.source, at.repo_real)) {
         fail Stop { msg: "keeping the live version requires a file inside the repository" }
     }
     check_record(record, at)?
     check_source(w, files)?
     if is_inside_repo(w.target, at) || version(w.target)? != files.live { fail changed(w.target) }
-    back_up_and_link(w.target, at, stamp) { live =>
+    let j = Journal.begin("fix", at, stamp)?
+    let run_stamp = j.log.id.clone()
+    errdefer j.finish_quiet(at)
+    let kept = back_up_and_link(w.target, at, run_stamp, mut j) { live, mut log =>
         if !matches(live, files.live)? { fail changed(w.target) }
         if keep {
-            keep_live(w, files, live, record, at, stamp)?
+            keep_live(w, files, live, record, at, run_stamp, mut log)?
         } else {
             check_source(w, files)?
-            link_and_record(w, record, at)?
+            link_and_record(w, record, at, mut log)?
             live.clone()
         }
     }?
+    j.finish(at)?
+    kept
 }
