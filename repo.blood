@@ -40,7 +40,9 @@ pub struct Unsaved {
 
 pub fn unsaved(repo: str) -> Unsaved needs { std.sys.Process } fails { Stop } {
     let changed: u64 = 0
-    for line in std.text.split(git_out(repo, ["status", "--porcelain"])?, "\n") { if !line.is_empty() { changed += 1 } }
+    // Edits inside a submodule can't be committed here, so don't count them as unsaved.
+    // A submodule moved to a different commit is still reported, since that can be committed.
+    for line in std.text.split(git_out(repo, ["status", "--porcelain", "--ignore-submodules=dirty"])?, "\n") { if !line.is_empty() { changed += 1 } }
     let ahead = std.sys.Process.run_status(git(repo, ["rev-list", "--count", "@{upstream}..HEAD"])) catch {
         std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
     }
