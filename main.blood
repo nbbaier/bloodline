@@ -20,6 +20,13 @@ priv struct UndoArgs {
 }
 
 @derive(cli.Command)
+priv struct AddArgs {
+    @cli.Command(positional: true, value_name: "FILE", help: "The file to move into the repository") file: str,
+    @cli.Command(long: "as", value_name: "PATH", help: "Where to put it in the repository") place: Option<str> = .None,
+    @cli.Command(help: "Add it even if it looks like it holds a password or key") allow_secrets: bool,
+}
+
+@derive(cli.Command)
 priv struct FixArgs {
     @cli.Command(positional: true, value_name: "PATH", help: "The path that should be a link") file: str,
     @cli.Command(value_name: "live|repo", help: "Which version to keep, without asking") keep: Option<str> = .None,
@@ -31,6 +38,7 @@ priv struct FixArgs {
 priv enum Verb {
     @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status(StatusArgs),
     @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
+    @cli.Command(help: "Move a file into the repository and link it back") Add(AddArgs),
     @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
     @cli.Command(help: "Reverse the latest apply or fix") Undo(UndoArgs),
 }
@@ -276,6 +284,7 @@ pub fn main() -> u8 {
                     match verb {
                         .Status(args) => status(plan, at, lists, args)?,
                         .Apply(args) => apply(plan, record, at, args)?,
+                        .Add(args) => add(wanted, record, at, args)?,
                         .Fix(args) => fix(plan, record, at, args)?,
                         .Undo(_) => 0,
                     }
