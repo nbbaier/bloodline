@@ -68,7 +68,7 @@ test "every state is told apart" {
 }
 
 test "a target reached through a linked folder is never replaced" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/config/git/config", "x")?
         std.sys.Fs.make_dir_all("/h/.config")?
@@ -97,7 +97,7 @@ test "the record cannot overlap a wanted link or be redirected into the reposito
 }
 
 test "apply links, removes only its own leftovers, and records what it made" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/config/f", "one")?
         std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/.mine")?
@@ -131,7 +131,7 @@ test "a backup never overwrites an earlier one" {
 }
 
 test "a folder of links can become one link, a folder with real files can't" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/kar/k.json", "x")?
         std.sys.Fs.make_dir_all("/h/.config/kar")?
@@ -162,7 +162,7 @@ test "broken links into the repository are reported, other broken links aren't" 
 }
 
 test "a new conflict stops apply and the record survives for a retry" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/f", "one")?
         let a = Wanted { source: "/h/.dotfiles/f", target: "/h/a" }
@@ -187,7 +187,7 @@ test "a new conflict stops apply and the record survives for a retry" {
 }
 
 test "a leftover redirected after planning and an unrelated temporary link are left alone" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/f", "one")?
         std.sys.Fs.symlink("/h/.dotfiles/f", "/h/old")?
@@ -208,7 +208,7 @@ test "a leftover redirected after planning and an unrelated temporary link are l
 }
 
 test "leftovers don't count as conflicts, and only the folders they empty are removed" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         // A folder of leftover links where a file should now be linked.
         put("/h/.dotfiles/c/a", "file now")?
@@ -235,21 +235,19 @@ test "leftovers don't count as conflicts, and only the folders they empty are re
     }
 }
 
-priv fn refuse(_s: str, t: str) -> Result<(), std.sys.IoError> { .Err(std.sys.IoError { kind: .Denied, path: t.clone() }) }
-
 test "a backup is put back when the link can't be made or the file changed" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = places()
         put("/h/.dotfiles/f", "one")?
         put("/h/d/x", "mine")?
-        let failed = try { back_up_and_link("/h/.dotfiles/d", "/h/d", at, "s", false) { s, t => refuse(s, t) }?; false } catch {
+        let failed = try { let _ = back_up_and_link("/h/d", at, "s") { _ => fail std.sys.IoError { kind: .Denied, path: "/h/d" } }?; false } catch {
             std.sys.IoError { .. } => true,
             _ => ?,
         }
         assert failed && std.sys.Fs.read_text("/h/d/x")? == "mine"
         // A save between the last check and the move: the file goes back untouched.
         put("/h/f", "saved")?
-        let stopped = try { back_up_and_link("/h/.dotfiles/f", "/h/f", at, "s", true) { s, t => make_link(s, t) }?; false } catch {
+        let stopped = try { link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s")?; false } catch {
             Stop { .. } => true,
             _ => ?,
         }
@@ -260,7 +258,162 @@ test "a backup is put back when the link can't be made or the file changed" {
         assert !put_back("/h/.local/state/bloodline/backups/s/g", "/h/g")? && std.sys.Fs.read_text("/h/g")? == "new"
         // A matching file is linked and its copy isn't kept.
         put("/h/f", "one")?
-        back_up_and_link("/h/.dotfiles/f", "/h/f", at, "s", true) { s, t => make_link(s, t) }?
+        link_same(Wanted { source: "/h/.dotfiles/f", target: "/h/f" }, at, "s")?
         assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f" && !std.sys.Fs.exists("/h/.local/state/bloodline/backups/s/f")?
+    }
+}
+
+priv fn hit(s: str) -> bool { !find_secrets("/h/.x", s).is_empty() }
+
+test "secrets are noticed, ordinary settings aren't" {
+    assert hit("export GH=ghp_abcdefghijklmnopqrstuvwxyz0123")
+    assert hit("-----BEGIN OPENSSH PRIVATE KEY-----")
+    assert hit("password = \"hunter2hunter2\"")
+    assert !hit("task-runner-with-a-long-name = 1")
+    assert !hit("password = $$PASSWORD_FROM_KEYCHAIN_1")
+    assert !hit("token: \n[user]\nname = me")
+    assert !find_secrets("/h/.netrc", "").is_empty()
+}
+
+test "fix checks the two versions again even when both still look replaced" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        put(w.source, "repo")?
+        put(w.target, "mine")?
+        let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+        put(w.target, "edit")?
+        let stopped = try { let _ = repair(w, files, true, [], at, "s")?; false } catch { Stop { .. } => true, _ => ? }
+        assert stopped && std.sys.Fs.read_text(w.target)? == "edit" && std.sys.Fs.read_text(w.source)? == "repo"
+        let newer = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+        put(w.source, "save")?
+        let refused = try { let _ = repair(w, newer, false, [], at, "s")?; false } catch { Stop { .. } => true, _ => ? }
+        assert refused && std.sys.Fs.read_text(w.source)? == "save" && std.sys.Fs.read_text(w.target)? == "edit"
+        assert !std.sys.Fs.exists(at.state)?
+    }
+}
+
+test "fix refuses a stale record and extends the current one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        put(w.source, "repo")?
+        put(w.target, "mine")?
+        let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+        put("${at.state}/links", "/h/another\n")?
+        for live in [true, false] {
+            let refused = try { let _ = repair(w, files, live, [], at, "s")?; false } catch { Stop { msg } => msg.contains("/links changed"), _ => ? }
+            assert refused && std.sys.Fs.read_text(w.source)? == "repo" && std.sys.Fs.read_text(w.target)? == "mine"
+            assert read_record(at)? == ["/h/another"]
+        }
+        let kept = repair(w, files, true, ["/h/another"], at, "s")?
+        assert std.sys.Fs.read_text(kept)? == "repo" && std.sys.Fs.read_text(w.source)? == "mine"
+        assert inspect(w, at)? == .Linked && read_record(at)? == ["/h/another", "/h/f"]
+    }
+}
+
+test "a new file during linking stays put and the error names the backup" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        put("/h/f", "old")?
+        let failed = try {
+            let _ = back_up_and_link("/h/f", at, "s") { kept =>
+                put("/h/f", "new")?
+                std.sys.Fs.symlink("/h/.dotfiles/f", "/h/f")?
+                kept.clone()
+            }?
+            false
+        } catch { std.sys.IoError { .. } => true, _ => ? }
+        let backup = "${at.state}/backups/s/f"
+        assert failed && std.sys.Fs.read_text("/h/f")? == "new" && std.sys.Fs.read_text(backup)? == "old"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(backup)
+    }
+}
+
+/// Simulate a symlink failure after the repository exchange, with or without a concurrent save.
+priv layer FailLink(save: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn symlink(source: str, target: str) fails { std.sys.IoError } {
+        if save {
+            std.sys.write_text(source, "new repo")?
+            std.sys.write_text(target, "new live")?
+        }
+        fail std.sys.IoError { kind: .Denied, path: target.clone() }
+    }
+    ..
+}
+
+test "fix restores both versions when linking fails and never overwrites a concurrent save" {
+    for save in [false, true] {
+        provide { std.sys.MemFs, FailLink(save), std.sys.Stdio.Capture } {
+            let at = places()
+            let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+            put(w.source, "repo")?
+            put(w.target, "live")?
+            let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+            let failed = try { let _ = repair(w, files, true, [], at, "s")?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed && read_record(at)?.is_empty()
+            let warnings = std.sys.Stdio.Capture.stderr_text()?
+            if save {
+                assert std.sys.Fs.read_text(w.source)? == "new repo" && std.sys.Fs.read_text(w.target)? == "new live"
+                let old = "${at.state}/backups/s/.dotfiles/f"
+                let live = "${at.state}/backups/s/f"
+                assert warnings.contains(old) && warnings.contains(live)
+                assert std.sys.Fs.read_text(old)? == "repo" && std.sys.Fs.read_text(live)? == "live"
+            } else {
+                assert warnings.is_empty()
+                assert std.sys.Fs.read_text(w.source)? == "repo" && std.sys.Fs.read_text(w.target)? == "live"
+            }
+        }
+    }
+}
+
+priv layer OtherVolume: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(source: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EXDEV, source) }
+    ..
+}
+
+test "fix explains a repository on another volume and restores the live file" {
+    provide { std.sys.MemFs, OtherVolume, std.sys.Stdio.Capture } {
+        let at = places()
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        put(w.source, "repo")?
+        put(w.target, "live")?
+        let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+        let error = try { repair(w, files, true, [], at, "s")? } catch { Stop { msg } => msg, _ => ? }
+        assert error.contains("another volume") && error.contains("XDG_STATE_HOME")
+        assert std.sys.Fs.read_text(w.source)? == "repo" && std.sys.Fs.read_text(w.target)? == "live"
+    }
+}
+
+priv layer MoveDuringFix(cross_volume: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if r#from == "/h/f" {
+            if cross_volume { fail std.sys.io_of(std.os.EXDEV, r#from) }
+            std.sys.write_text(r#from, "last save")?
+        }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+test "fix checks the moved live file and explains a state folder on another volume" {
+    for cross_volume in [true, false] {
+        for live in [false, true] {
+            provide { std.sys.MemFs, MoveDuringFix(cross_volume), std.sys.Stdio.Capture } {
+                let at = places()
+                let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+                put(w.source, "repo")?
+                put(w.target, "live")?
+                let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+                let error = try { repair(w, files, live, [], at, "s")? } catch { Stop { msg } => msg, _ => ? }
+                if cross_volume {
+                    assert error.contains("another volume") && error.contains("XDG_STATE_HOME")
+                    assert std.sys.Fs.read_text(w.target)? == "live"
+                } else {
+                    assert error.contains("changed") && std.sys.Fs.read_text(w.target)? == "last save"
+                }
+                assert std.sys.Fs.read_text(w.source)? == "repo" && read_record(at)?.is_empty()
+            }
+        }
     }
 }

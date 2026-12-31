@@ -6,7 +6,9 @@ bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 top=$(mktemp -d) || exit 1
 top=$(cd "$top" && pwd -P) || exit 1
 trap 'rm -rf "$top"' EXIT
-export HOME="$top/my home"
+export HOME="$top/owner's home"
+mkdir "$top/bin" && ln -s "$bin" "$top/bin/bloodline" || exit 1
+export PATH="$top/bin:$PATH"
 unset DOTFILES XDG_STATE_HOME XDG_CONFIG_HOME
 R="$HOME/.dotfiles" S="$HOME/.local/state/bloodline"
 code="$HOME/Library/Application Support/Code/User"
@@ -77,14 +79,21 @@ ok 'a missing link' '[[ $out == *"missing    ~/.jq"* ]]'
 ok 'an identical real file, in a path with spaces' '[[ $out == *"unlinked   ~/Library/Application Support/Code/User/settings.json"* ]]'
 ok 'a link to somewhere else' '[[ $out == *"elsewhere  ~/.zshenv (links to /elsewhere)"* ]]'
 ok 'a broken link into the repository' '[[ $out == *"broken     ~/.old"* ]]'
-ok 'the diff command it prints works' 'eval "$(echo "$out" | sed -n "s/^ *-> //p")" | grep -q "^> live"'
+suggestion=$(printf '%s\n' "$out" | sed -n 's/^ *-> \(bloodline fix .*topgrade.toml.*\)$/\1/p')
+out=$(eval "$suggestion" </dev/null 2>&1); rc=$?
+ok 'the suggested fix runs as printed with spaces in HOME, shows the diff and stops without a terminal' '[ $rc = 2 ] && [[ $out == *"-a = 1"* && $out == *"+live"* && $out == *"--keep"* ]] && [ "$before" = "$(tree)" ]'
 ok 'status changes nothing, including the git index' '[ "$before" = "$(tree)" ] && [ "$index" = "$(cksum "$R/.git/index")" ]'
 echo x >> "$R/README.md"
 run status; ok 'uncommitted changes' '[[ $out == *"1 uncommitted change in"* ]]'
-for verb in add fix; do run $verb; ok "there is no $verb" '[ $rc != 0 ] && [ -f "$T" ] && [ ! -L "$T" ]'; done
+run add; ok 'there is no add' '[ $rc != 0 ] && [ -f "$T" ] && [ ! -L "$T" ]'
 before=$(tree)
 run apply -n; ok 'dry run lists both conflicts without writing' '[ $rc = 1 ] && [[ $out == *"replaced   ~/.config/topgrade.toml"* && $out == *"elsewhere  ~/.zshenv"* ]] && [ "$before" = "$(tree)" ]'
 run apply; ok 'conflicts prevent all changes' '[ $rc = 1 ] && [[ $out == *"2 paths need"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$HOME/.jq"; ok 'fix leaves missing paths for apply' '[ $rc = 0 ] && [[ $out == *"bloodline apply"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$code/settings.json"; ok 'fix leaves identical files for apply' '[ $rc = 0 ] && [ "$before" = "$(tree)" ]'
+run fix "$HOME/.old" --keep repo; ok 'fix refuses an unconfigured path' '[ $rc = 2 ] && [[ $out == *"bloodline.toml"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$HOME/.zshenv" --keep live; ok 'a foreign link cannot be kept as live' '[ $rc = 2 ] && [[ $out == *"only the repository"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$HOME/.zshenv" --keep repo; ok 'fix backs up the foreign link itself' '[ $rc = 0 ] && [ "$(readlink "$HOME/.zshenv")" = "$R/zshenv/.zshenv" ] && [ "$(readlink "$S"/backups/*/.zshenv)" = /elsewhere ]'
 rm "$HOME/.zshenv"; ln -s "$R/gone" "$HOME/.zshenv"
 before=$(tree)
 run apply; ok 'one different file stops the entire plan' '[ $rc = 1 ] && [[ $out == *"1 path needs"* ]] && [ "$before" = "$(tree)" ]'
@@ -97,6 +106,7 @@ rm "$code/snippets/a.json"; rmdir "$code/snippets"; echo mine > "$code/snippets"
 rm "$HOME/.jq"
 before=$(tree)
 run apply; ok 'a blocked parent stops the whole plan' '[ $rc = 1 ] && [[ $out == *"blocked    ~/Library/Application Support/Code/User/snippets/a.json"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$code/snippets/a.json" --keep repo; ok 'fix explains a blocked parent' '[ $rc = 2 ] && [[ $out == *"not a folder"* ]] && [ "$before" = "$(tree)" ]'
 rm "$code/snippets"
 run apply; ok 'missing parent folders are made' '[ $rc = 0 ] && [ "$(readlink "$code/snippets/a.json")" = "$R/apps/vscode/snippets/a.json" ]'
 
@@ -123,6 +133,7 @@ T
 echo mine > "$HOME/.config/git/local"
 before=$(tree)
 run apply; ok 'a folder with a real file stops apply' '[ $rc = 1 ] && [[ $out == *"replaced   ~/.config/git"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$HOME/.config/git" --keep live; ok 'a whole folder cannot be kept as live' '[ $rc = 2 ] && [ "$before" = "$(tree)" ]'
 rm "$HOME/.config/git/local"
 run apply; ok 'back up the intact folder before linking it' '[ $rc = 0 ] && [ "$(readlink "$HOME/.config/git")" = "$R/config/git" ] && [ "$(readlink "$XDG_STATE_HOME"/bloodline/backups/*/.config/git/config)" = "$R/config/git/config" ] && ! grep -Fxq "$HOME/.config/git/config" "$record"'
 
@@ -192,6 +203,7 @@ mkdir "$HOME/.config/empty"; put config/empty file
 before=$(tree)
 run apply; ok 'an already empty folder still blocks apply' '[ $rc = 1 ] && [[ $out == *"replaced   ~/.config/empty"* ]] && [ "$before" = "$(tree)" ]'
 
+run fix "$HOME/.config/empty" --keep repo; ok 'fix refuses a folder where a file belongs' '[ $rc = 2 ] && [[ $out == *"folder where a file"* ]] && [ "$before" = "$(tree)" ]'
 rmdir "$HOME/.config/empty"; rm "$R/config/empty"
 
 # A folder emptied of leftovers stays unless a link takes its place: it may be the user's own.
@@ -212,6 +224,60 @@ if [ "$(id -u)" != 0 ]; then
     chmod 755 "$HOME/.config"
     ok 'a folder that cannot be removed gets its last leftover back' '[ $rc = 2 ] && [ ! -e "$C/a" ] && [ ! -L "$C/a" ] && [ "$(readlink "$C/p/b")" = "$R/config/c2/p/b" ] && grep -Fxq "$C/p/b" "$record" && ! grep -Fxq "$C/a" "$record"'
     run apply; ok 'retry replaces the emptied folder' '[ $rc = 0 ] && [ "$(readlink "$C")" = "$R/config/c2" ] && ! grep -Fq "$C/" "$record"'
+fi
+
+# Start with no state. The source is itself a relative link to an edited repository file.
+export XDG_STATE_HOME="$HOME/fix state"
+S="$XDG_STATE_HOME/bloodline"
+F="$HOME/.config/.curlrc"
+src="$R/config/curlrc"
+echo uncommitted > "$src"; chmod 751 "$src"
+rm "$F"; echo mine > "$F"; chmod 600 "$F"
+before=$(tree)
+run fix "$F" --keep bad; ok 'invalid choice changes nothing' '[ $rc = 2 ] && [ "$before" = "$(tree)" ]'
+run fix '~/.config/.curlrc' --keep live
+ok 'keep live preserves the repository link, its permissions and uncommitted backup' '[ $rc = 0 ] && [ "$(readlink "$F")" = "$R/config/.curlrc" ] && [ "$(readlink "$R/config/.curlrc")" = curlrc ] && [ "$(cat "$src")" = mine ] && [ "$(cat "$S"/backups/*/.dotfiles/config/curlrc)" = uncommitted ] && [ "$(stat -c %a "$src" 2>/dev/null || stat -f %Lp "$src")" = 751 ] && [ "$(tail -1 "$S/links")" = "$F" ]'
+before=$(tree)
+run fix "$F"; ok 'fix leaves a correct link alone' '[ $rc = 0 ] && [[ $out == *"already linked"* ]] && [ "$before" = "$(tree)" ]'
+
+C="$code/settings.json"
+rm "$C"; echo editor > "$C"
+out=$(cd "$HOME" && "$bin" fix "Library/Application Support/Code/User/settings.json" --keep repo 2>&1 </dev/null); rc=$?
+ok 'keep repo from a relative path with spaces backs up the live file and extends the record' '[ $rc = 0 ] && [ "$(readlink "$C")" = "$R/apps/vscode/settings.json" ] && [ "$(cat "$C")" = "{}" ] && [ "$(cat "$S"/backups/*/Library/"Application Support"/Code/User/settings.json)" = editor ] && grep -Fxq "$F" "$S/links" && grep -Fxq "$C" "$S/links"'
+
+# A repository symlink must never redirect a write outside the repository.
+echo outside > "$HOME/outside"; ln -s "$HOME/outside" "$R/config/external"
+echo local > "$HOME/.config/external"
+before=$(tree)
+run fix "$HOME/.config/external" --keep live
+ok 'keep live refuses a repository source pointing outside' '[ $rc = 2 ] && [[ $out == *"inside the repository"* ]] && [ "$before" = "$(tree)" ]'
+
+rm "$F"; printf 'first\nghp_madeupEXAMPLE00000000000\n' > "$F"
+before=$(tree)
+out=$("$bin" fix "$F" --keep live 2>&1 >"$top/diff" </dev/null); rc=$?
+ok 'a token is refused and only the diff contains the value' '[ $rc = 2 ] && [[ $out == *"line 2:"*"access token"* && $out != *"ghp_"* && $out == *"--allow-secrets"* ]] && grep -q ghp_ "$top/diff" && [ "$before" = "$(tree)" ]'
+run fix "$F" --keep live --allow-secrets; ok 'explicitly allow a made-up token' '[ $rc = 0 ] && [ -L "$F" ] && grep -q ghp_ "$src"'
+rm "$F"; printf 'binary\0content' > "$F"
+before=$(tree)
+run fix "$F"; ok 'binary files have an explanation instead of a diff' '[ $rc = 2 ] && [[ $out == *"binary files"* && $out != *"content"* ]] && [ "$before" = "$(tree)" ]'
+run fix "$F" --keep repo; ok 'keep repo works on binary files' '[ $rc = 0 ] && [ -L "$F" ]'
+
+mkdir "$HOME/whole"; echo local > "$HOME/whole/file"
+put whole/file repo
+printf '\n[[link]]\nfrom = "whole"\nto = "~/whole"\nwhole = true\n' >> "$R/bloodline.toml"
+run fix "$HOME/whole" --keep repo
+ok 'keep repo backs up a real folder intact' '[ $rc = 0 ] && [ "$(readlink "$HOME/whole")" = "$R/whole" ] && [ "$(cat "$S"/backups/*/whole/file)" = local ]'
+
+# The backups directory is writable but the record cannot be replaced.
+if [ "$(id -u)" != 0 ]; then
+    rm "$C"; echo local > "$C"
+    old_record=$(cksum "$S/links")
+    chmod 555 "$S"
+    for keep in live repo; do
+        run fix "$C" --keep "$keep"
+        ok "a failed record write restores both versions for --keep $keep" '[ $rc = 2 ] && [ ! -L "$C" ] && [ "$(cat "$C")" = local ] && [ "$(cat "$R/apps/vscode/settings.json")" = "{}" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
+    done
+    chmod 755 "$S"
 fi
 
 printf 'nonsense' >> "$R/bloodline.toml"; before=$(tree)

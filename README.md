@@ -17,6 +17,7 @@ blood build -o ~/.local/bin/bloodline
 
 ```sh
 bloodline status
+bloodline fix ~/.zshenv
 bloodline apply --dry-run    # or -n
 bloodline apply
 ```
@@ -35,8 +36,39 @@ nothing. It exits 0 when every link is right, 1 when one needs attention, and 2 
 | broken | An unrecorded link to a file that is gone from the repository |
 | blocked | Something above the path is in the way |
 
-Each replaced file comes with a `diff` command. Look at the difference before relinking, since
-relinking with `ln -sf` overwrites the live file.
+Where a link needs a decision, `status` prints a `bloodline fix` command you can paste into a shell.
+
+### Fix
+
+If an app saves over a link, run `bloodline fix PATH` with the path in your home folder. It accepts
+absolute paths, relative paths and paths starting with `~/`. It shows a diff from the repository's
+file to the live file (or a notice for binary files), then asks which to keep. Enter `l` for live,
+`r` for repository or `q` to quit. To skip the question, pass `--keep`.
+
+```sh
+bloodline fix ~/.zshenv --keep live
+bloodline fix "$HOME/Library/Application Support/Code/User/settings.json" --keep repo
+```
+
+- `--keep live` puts the live content in the repository, keeping the repository file's permissions.
+  It backs up the previous repository file, including uncommitted edits. If the source is a link
+  to another file in the repository, that file is updated and the link stays in place.
+- `--keep repo` backs up the live file. This is the only choice for a link pointing elsewhere
+  or a real folder where the whole folder should be linked. The backup holds the link itself
+  or the entire folder.
+
+Both choices restore the link, record it and print the timestamped backup path. If either version
+changes while you decide, run `fix` again to review it. If a step fails, `fix` tries to restore
+the originals and tells you where to find any backup it couldn't restore.
+
+Before keeping a live file, `fix` checks for common signs of passwords and keys. The check can
+miss secrets or flag harmless text. Review the file before overriding it with `--allow-secrets`.
+The warning omits the value, but **the diff shows file contents**, even with `--keep`.
+
+`fix` exits 0 on success, including when the link is already right or `apply` can handle it.
+Quitting exits 1. Without a terminal, a decision requires `--keep` or `fix` shows the difference
+and exits 2 without making changes. An unconfigured path, a blocked path, a folder where a file
+belongs or another error also exits 2.
 
 ### Apply
 
@@ -52,13 +84,14 @@ compared once more before it is linked; if it changed in the meantime, it is put
 stops.
 
 The state folder is `~/.local/state/bloodline`, or `$XDG_STATE_HOME/bloodline` if set. Backups are
-moved there, not copied, so it must be on the same volume as the files `apply` links.
-Its `links` file records links made by `apply` and links it found already correct, including ones
+moved there, so it must be on the same volume as the paths being backed up, including the
+repository file for `fix --keep live`.
+Its `links` file records links made by `apply` or `fix` and links `apply` found already correct, including ones
 you made by hand. After a rename or config change, `apply` removes a leftover only if it still
 points into the repository. Leftovers don't count as conflicts: a link or folder that is only in
 the way because of them is put right once they are removed. A folder left empty by removing
 leftovers is removed only when a link takes its place; otherwise it stays, since it may be yours. Recorded links that point outside the repository, such as into another one used through
-`DOTFILES`, stay in the record and are left alone. Both commands report unrecorded broken links in
+`DOTFILES`, stay in the record and are left alone. `status` and `apply` report unrecorded broken links in
 the folders they check and leave them alone.
 
 `apply` exits 0 on success. An invalid config or an error during the run exits 2. If a step fails

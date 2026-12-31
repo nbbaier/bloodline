@@ -8,11 +8,19 @@ priv struct ApplyArgs {
     @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
 }
 
+@derive(cli.Command)
+priv struct FixArgs {
+    @cli.Command(positional: true, value_name: "PATH", help: "The path that should be a link") file: str,
+    @cli.Command(value_name: "live|repo", help: "Which version to keep, without asking") keep: Option<str> = .None,
+    @cli.Command(help: "Keep the live version even if it looks like it holds a password or key") allow_secrets: bool,
+}
+
 /// Keeps the files in your dotfiles repository linked into your home folder.
-@derive(cli.Command, Copy)
+@derive(cli.Command)
 priv enum Verb {
     @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status,
     @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
+    @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out_or_broken_pipe("$text\n") ?? false }
@@ -66,7 +74,9 @@ priv fn print_plan(plan: Plan, home: str) -> u64 needs { std.sys.Stdio } {
     for item in plan.items {
         if item.state is .Linked { good += 1; continue }
         say(describe(item, home))
-        if item.state is .Replaced { say("           -> diff ${quoted(item.wanted.source)} ${quoted(item.wanted.target)}") }
+        if item.state is .Replaced || item.state is .Foreign { .. } || (item.state is .Folder && item.wanted.whole) {
+            say("           -> bloodline fix ${quoted(item.wanted.target)}")
+        }
     }
     for path in plan.leftovers { say("leftover   ${tilde(path, home)} (apply will remove this link)") }
     for path in plan.strays { say("broken     ${tilde(path, home)} (not in the record, left alone)") }
@@ -107,8 +117,92 @@ priv fn apply(plan: Plan, record: Vec<str>, at: Places, args: ApplyArgs) -> u8 n
     0
 }
 
+/// Expand a relative path without following the link we are being asked to fix.
+priv fn full_path(raw: str, home: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let path = untilde(raw, home)
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    let absolute = std.path.normalize(std.path.join(std.sys.cwd()?, path))
+    // cwd is physical, while HOME can use a spelling such as /tmp instead of /private/tmp.
+    let real = std.sys.Fs.resolve(home)?
+    if real != home && is_under(absolute, real) { return "$home${absolute[real.len()..absolute.len()]}" }
+    absolute
+}
+
+priv fn ask(question: str) -> str needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(question) ?? false
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let line = reader.next_line() catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None
+    }
+    match line { .Some(l) => std.text.lower(l.trim()), .None => "" }
+}
+
+priv fn binary(data: [u8]) -> bool {
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return true }
+    try { std.bytes.validate_utf8(data)?; false } catch { std.Malformed { .. } => true }
+}
+
+priv fn print_diff(saved: [u8], live: [u8]) needs { std.sys.Stdio } {
+    if binary(saved) || binary(live) {
+        say("These are binary files, so there is no diff to show.")
+        return
+    }
+    let patch = diff.format_unified(saved, live, "repository", "live", 3)
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(patch.view_of()) ?? false
+}
+
+priv fn fix(plan: Plan, record: Vec<str>, at: Places, args: FixArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
+    let path = full_path(args.file, at.home)?
+    let name = tilde(path, at.home)
+    if args.keep is .Some(k) && k != "live" && k != "repo" { fail Stop { msg: "--keep takes 'live' or 'repo'" } }
+    let found: Option<Item> = .None
+    for item in plan.items { if item.wanted.target == path { found = .Some(item.clone()) } }
+    let .Some(item) = found else { fail Stop { msg: "bloodline.toml doesn't link anything at $name" } }
+    let w = item.wanted
+    match item.state {
+        .Linked => { say("$name is already linked."); return 0 },
+        .Missing | .Moved | .Same | .OldFolder | .Emptied => {
+            say("$name has nothing to decide. Run 'bloodline apply'.")
+            return 0
+        },
+        .Blocked { why } => fail Stop { msg: "$name: $why" },
+        .Folder => {
+            if !w.whole { fail Stop { msg: "$name is a folder where a file should be linked. Move it out of the way" } }
+            say("$name is a real folder. Keeping the repository's version moves this one to a backup.")
+        },
+        .Foreign { to } => say("$name links to ${tilde(to, at.home)}. The link will move to a backup."),
+        .Replaced => {},
+    }
+    let files = review(item, at)?
+    let either = item.state is .Replaced
+    if either { print_diff(files.saved.bytes, files.live.bytes) }
+    let keep = args.keep ?? ""
+    if keep.is_empty() {
+        if !std.sys.Stdio.is_tty(0) {
+            fail Stop { msg: if either { "run it again with --keep live or --keep repo" } else { "run it again with --keep repo" } }
+        }
+        let answer = ask(if either { "Keep the [l]ive version, the [r]epository version, or [q]uit? " } else { "Link it to the [r]epository version, or [q]uit? " })
+        keep = if answer == "l" || answer == "live" { "live" } else if answer == "r" || answer == "repo" { "repo" } else { "" }
+        if keep.is_empty() { say("Nothing was changed."); return 1 }
+    }
+    if keep == "live" {
+        if !either { fail Stop { msg: "only the repository's version can be kept for $name" } }
+        check_secrets(path, files.live.bytes, args.allow_secrets, at.home)?
+    }
+    // The config or Git's list of files may have changed while the question was open.
+    if args.keep.is_none() {
+        let (now, wanted) = load()?
+        if now.repo_real != at.repo_real || !wanted.contains(w) {
+            fail Stop { msg: "the link for $name changed while bloodline was running. Run it again" }
+        }
+    }
+    let kept = repair(w, files, keep == "live", record, at, stamp())?
+    say("Linked $name. The ${if keep == "live" { "repository's old" } else { "live" }} version is at ${tilde(kept, at.home)}")
+    0
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys } {
         let verb = cli.parse_versioned<Verb>("bloodline", VERSION, std.os.args()) catch { e => return cli.report(e) }
         try {
             let (at, wanted) = load()?
@@ -117,6 +211,7 @@ pub fn main() -> u8 {
             match verb {
                 .Status => status(plan, at)?,
                 .Apply(args) => apply(plan, record, at, args)?,
+                .Fix(args) => fix(plan, record, at, args)?,
             }
         } catch {
             Stop { msg } => { std.sys.Stdio.eprintln("bloodline: $msg"); 2 },
