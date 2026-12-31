@@ -343,6 +343,7 @@ srun status
 sok 'plain status ignores an edit inside a submodule' '[ $rc = 0 ] && [[ $out == *"1 link is in place"* ]] && [[ $out != *uncommitted* ]] && [ -z "$err" ]'
 srun status --short
 sok 'status --short ignores an edit inside a submodule' '[ $rc = 0 ] && [ -z "$out" ] && [ -z "$err" ]'
+git -C "$SR/sub" config user.name t; git -C "$SR/sub" config user.email t@example.com
 git -C "$SR/sub" add -A; git -C "$SR/sub" commit -qm moved
 srun status
 sok 'plain status counts a submodule moved to a new commit' '[ $rc = 0 ] && [[ $out == *"1 uncommitted change"* ]]'
