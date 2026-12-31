@@ -13,6 +13,12 @@ run() {
 	out=$("$bin" "$@" 2>&1 </dev/null)
 	rc=$?
 }
+tz_run() {
+	zone=$1
+	shift
+	out=$(TZ="$zone" "$bin" "$@" 2>&1 </dev/null)
+	rc=$?
+}
 ok() { if eval "$2"; then pass=$((pass + 1)); else
 	fail=$((fail + 1))
 	printf 'FAIL %s (exit %s)\n%s\n' "$1" "$rc" "$out"
@@ -176,12 +182,95 @@ before=$(tree)
 run undo --dry-run
 ok 'an extra file in a created folder blocks even a dry-run' '[ $rc = 1 ] && [[ $out == *"~/new changed"* ]] && [ "$before" = "$(tree)" ]'
 
+# A link replacing a folder emptied of leftovers also covers nested empty folders.
+new_case
+mkdir -p "$R/e/d/nested"
+echo z >"$R/e/d/z"
+echo nested >"$R/e/d/nested/z"
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "e"
+to = "~/e"
+T
+run apply
+ok 'set up nested links before emptying their folders' '[ $rc = 0 ] && [ -L "$HOME/e/d/z" ] && [ -L "$HOME/e/d/nested/z" ]'
+rm "$R/e/d/z" "$R/e/d/nested/z"
+rmdir "$R/e/d/nested" "$R/e/d"
+echo replacement >"$R/e/d"
+run apply
+ok 'replace emptied nested folders with one link' '[ $rc = 0 ] && [ -L "$HOME/e/d" ]'
+before=$(tree)
+run undo --dry-run
+ok 'dry-run accepts a later link at an earlier removed folder' '[ $rc = 0 ] && [ "$before" = "$(tree)" ]'
+run undo
+ok 'undo restores the removed folder and its nested folder' '[ $rc = 0 ] && [ ! -L "$HOME/e/d" ] && [ "$(readlink "$HOME/e/d/z")" = "$R/e/d/z" ] && [ "$(readlink "$HOME/e/d/nested/z")" = "$R/e/d/nested/z" ]'
+
+# Run order must not depend on local time, time zone, or process id.
+new_case
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "one"
+to = "~/a"
+T
+tz_run Asia/Tokyo apply
+ok 'make the first run in a forward timezone' '[ $rc = 0 ]'
+first=$(find "$S/runs" -type f -name '*.json' | sort | tail -1)
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "one"
+to = "~/a"
+[[link]]
+from = "two"
+to = "~/b"
+T
+sleep 1
+tz_run America/Chicago apply
+ok 'make the later run in a backward timezone' '[ $rc = 0 ]'
+second=$(find "$S/runs" -type f -name '*.json' | sort | tail -1)
+ok 'sequence ids order runs independently of the clock' '[[ "$first" < "$second" ]]'
+run undo
+ok 'undo selects the later run across timezone changes' '[ $rc = 0 ] && [ ! -e "$HOME/b" ] && [ "$(readlink "$HOME/a")" = "$R/one" ]'
+
+# A latest run reversed by hand is discarded, not skipped in favour of an older run.
+new_case
+cat >"$R/bloodline.toml" <<'T'
+[[link]]
+from = "one"
+to = "~/a"
+T
+run apply
+ok 'make an older run before manual reversal' '[ $rc = 0 ]'
+cat >>"$R/bloodline.toml" <<'T'
+[[link]]
+from = "two"
+to = "~/b"
+T
+run apply
+ok 'make the latest run before manual reversal' '[ $rc = 0 ]'
+rm "$HOME/b"
+run undo
+ok 'a manually reversed latest run does not undo the previous run' '[ $rc = 0 ] && [[ $out == *"nothing left to undo"* && $out == *"discarded"* ]] && [ -L "$HOME/a" ] && [ ! -e "$HOME/b" ]'
+run undo
+ok 'a second explicit undo can still reverse the previous run' '[ $rc = 0 ] && [ ! -e "$HOME/a" ]'
+
+# An unreadable latest log needs a way out that does not require editing the code.
+if [ "$(id -u)" != 0 ]; then
+	new_case
+	run apply
+	ok 'make a log before making it unreadable' '[ $rc = 0 ]'
+	latest=$(find "$S/runs" -type f -name '*.json' | sort | tail -1)
+	chmod 000 "$latest"
+	run undo
+	ok 'an unreadable log explains which file can be removed' '[ $rc = 2 ] && [[ $out == *"$latest"* && $out == *"Remove that file"* ]] && [ -L "$HOME/f" ]'
+	chmod 600 "$latest"
+fi
+
 # The add branch is not built here: write its forward-compatible entry directly.
 new_case
 run apply
 ok 'make an older run before the add entry' '[ $rc = 0 ]'
 cat >"$S/runs/99999999-999999-add.json" <<'J'
-{"version":1,"command":"add","id":"99999999-999999-add","undoing":false,"steps":[]}
+{"version":2,"command":"add","id":"99999999-999999-add"}
 J
 run undo
 ok 'add points to forget and never undoes something older' '[ $rc = 2 ] && [[ $out == *"bloodline forget"* && $out == *"nothing was changed"* ]] && [ -L "$HOME/f" ]'
@@ -196,8 +285,8 @@ mkdir -p "$S/backups/000-old" "$S/backups/000-new" "$S/backups/$id" "$S/backups/
 echo old >"$S/backups/000-old/file"
 echo new >"$S/backups/000-new/file"
 echo latest >"$S/backups/$id/file"
-printf '{"version":1,"command":"apply","id":"000-old","steps":[]}\n' >"$S/runs/000-old.json"
-printf '{"version":1,"command":"apply","id":"000-new","steps":[]}\n' >"$S/runs/000-new.json"
+printf '{"version":2,"command":"apply","id":"000-old"}\n' >"$S/runs/000-old.json"
+printf '{"version":2,"command":"apply","id":"000-new"}\n' >"$S/runs/000-new.json"
 mkdir "$top/outside"
 echo safe >"$top/outside/file"
 ln -s "$top/outside" "$S/backups/000-tree/escape"

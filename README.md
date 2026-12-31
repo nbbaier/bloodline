@@ -132,11 +132,12 @@ links. When a whole folder should be linked and the existing folder holds only l
 repository, it saves the folder under `backups/` in the state folder before linking it.
 It checks each path again before changing it. An identical file is moved to `backups/` and
 compared once more before it is linked; if it changed in the meantime, it is put back and `apply`
-stops.
+stops. That backup is kept for up to 30 days for undo, so private file contents can remain there.
 
 The state folder is `~/.local/state/bloodline`, or `$XDG_STATE_HOME/bloodline` if set. Backups are
 moved there, so it must be on the same volume as the paths being backed up, including the
-repository file for `fix --keep live`.
+repository file for `fix --keep live`. The state folder itself must be a real directory, not a
+symlink.
 Its `links` file records links made by `apply` or `fix` and links `apply` found already correct, including ones
 you made by hand. After a rename or config change, `apply` removes a leftover only if it still
 points into the repository. Leftovers don't count as conflicts: a link or folder that is only in

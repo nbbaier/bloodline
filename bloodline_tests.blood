@@ -360,8 +360,9 @@ test "fix restores both versions when linking fails and never overwrites a concu
             let warnings = std.sys.Stdio.Capture.stderr_text()?
             if save {
                 assert std.sys.Fs.read_text(w.source)? == "new repo" && std.sys.Fs.read_text(w.target)? == "new live"
-                let old = "${at.state}/backups/s-0-0-000001/.dotfiles/f"
-                let live = "${at.state}/backups/s-0-0-000001/f"
+                let .Some(log) = latest_log(at)? else { fail Stop { msg: "missing log" } }
+                let old = "${at.state}/backups/${log.id}/.dotfiles/f"
+                let live = "${at.state}/backups/${log.id}/f"
                 assert warnings.contains(old) && warnings.contains(live)
                 assert std.sys.Fs.read_text(old)? == "repo" && std.sys.Fs.read_text(live)? == "live"
             } else {

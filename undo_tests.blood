@@ -149,18 +149,34 @@ test "a pending intent is safe whether its operation ran or not" {
     }
 }
 
+test "a torn final intent is ignored" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        let j = Journal.begin("apply", at, "s")?
+        j.note_create("/h/f", link_node("/h/.dotfiles/f"))?
+        std.sys.Fs.symlink("/h/.dotfiles/f", "/h/f")?
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(j.file), .Append)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("{\"kind\":"))?
+        assert undo(at, false)? == 0
+        assert kind_at("/h/f")?.is_none()
+    }
+}
+
 test "an unsafe backup path in a log is refused" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let at = undo_at()
         undo_put("/h/.dotfiles/f", "one")?
         let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
         carry_out(make_plan([w], [], at)?, [], at, "s")?
-        let text = std.sys.Fs.read_text("${at.state}/runs/s-0-0-000001.json")?
-        let log = std.json.decode<RunLog>(text)?
-        log.steps[0].other = "/outside"
+        let .Some(log) = latest_log(at)? else { fail Stop { msg: "missing log" } }
+        let path = "${at.state}/runs/${log.id}.json"
+        let lines = std.text.split(std.sys.Fs.read_text(path)?, "\n")
+        let step = std.json.decode<Step>(lines[1])?
+        step.other = "/outside"
         // Use a move step with a path outside this run's backup folder.
-        log.steps[0].kind = "move"
-        std.sys.write_text("${at.state}/runs/s-0-0-000001.json", std.json.encode(log))?
+        step.kind = "move"
+        std.sys.write_text(path, "${lines[0]}\n${std.json.encode(step)}\n")?
         let refused = try { let _ = undo(at, false)?; false } catch { Stop { msg } => msg.contains("unsafe backup"), _ => ? }
         assert refused && std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f"
     }
@@ -173,7 +189,8 @@ test "a backup folder linked out of state is never followed" {
         undo_put("/h/f", "one")?
         let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
         carry_out(make_plan([w], [], at)?, [], at, "s")?
-        let backups = "${at.state}/backups/s-0-0-000001"
+        let .Some(log) = latest_log(at)? else { fail Stop { msg: "missing log" } }
+        let backups = "${at.state}/backups/${log.id}"
         std.sys.Fs.rename(backups, "/h/outside")?
         std.sys.Fs.symlink("/h/outside", backups)?
         let refused = try { let _ = undo(at, false)?; false } catch { Stop { msg } => msg.contains("linked out"), _ => ? }
