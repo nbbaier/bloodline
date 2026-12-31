@@ -8,6 +8,11 @@ priv struct ApplyArgs {
     @cli.Command(short: "n", help: "Print what would change, and change nothing") dry_run: bool,
 }
 
+@derive(cli.Command, Copy)
+priv struct StatusArgs {
+    @cli.Command(short: "s", help: "One line of counts for a shell prompt, nothing when all is well") short: bool,
+}
+
 @derive(cli.Command)
 priv struct FixArgs {
     @cli.Command(positional: true, value_name: "PATH", help: "The path that should be a link") file: str,
@@ -18,7 +23,7 @@ priv struct FixArgs {
 /// Keeps the files in your dotfiles repository linked into your home folder.
 @derive(cli.Command)
 priv enum Verb {
-    @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status,
+    @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status(StatusArgs),
     @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
     @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
 }
@@ -83,7 +88,34 @@ priv fn print_plan(plan: Plan, home: str) -> u64 needs { std.sys.Stdio } {
     good
 }
 
-priv fn status(plan: Plan, at: Places) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { Stop } {
+/// Every path plain `status` lists as needing attention: links out of place, leftover
+/// links to remove, and broken links into the repository.
+priv fn needing_attention(plan: Plan) -> u64 {
+    let n: u64 = plan.leftovers.len() + plan.strays.len()
+    for item in plan.items { if !(item.state is .Linked) { n += 1 } }
+    n
+}
+
+/// The one line `status --short` prints, or empty when there is nothing to report.
+priv fn short_line(plan: Plan, at: Places) -> str needs { std.sys.Process } fails { Stop } {
+    let parts: Vec<str> = []
+    let links = needing_attention(plan)
+    if links > 0 { parts.push(count(links, "link", "links")) }
+    let u = unsaved(at.repo)?
+    if u.changed > 0 { parts.push(count(u.changed, "uncommitted", "uncommitted")) }
+    match u.unpushed {
+        .Some(n) => if n > 0 { parts.push(count(n, "unpushed", "unpushed")) },
+        .None => {},
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn status(plan: Plan, at: Places, short: bool) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { Stop } {
+    if short {
+        let line = short_line(plan, at)?
+        if !line.is_empty() { say(line) }
+        return 0
+    }
     let good = print_plan(plan, at.home)
     let clean = plan.is_clean()
     let total = count(plan.items.len(), "link is", "links are")
@@ -204,19 +236,23 @@ priv fn fix(plan: Plan, record: Vec<str>, at: Places, args: FixArgs) -> u8 needs
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys } {
         let verb = cli.parse_versioned<Verb>("bloodline", VERSION, std.os.args()) catch { e => return cli.report(e) }
+        let short = match verb {
+            .Status(args) => args.short,
+            _ => false,
+        }
         try {
             let (at, wanted) = load()?
             let record = read_record(at)?
             let plan = make_plan(wanted, record, at)?
             match verb {
-                .Status => status(plan, at)?,
+                .Status(_) => status(plan, at, short)?,
                 .Apply(args) => apply(plan, record, at, args)?,
                 .Fix(args) => fix(plan, record, at, args)?,
             }
         } catch {
-            Stop { msg } => { std.sys.Stdio.eprintln("bloodline: $msg"); 2 },
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodline: $path: ${kind.message()}"); 2 },
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodline: a file that should be text isn't"); 2 },
+            Stop { msg } => { if short { say("can't check"); 0 } else { std.sys.Stdio.eprintln("bloodline: $msg"); 2 } },
+            std.sys.IoError { kind, path } => { if short { say("can't check"); 0 } else { std.sys.Stdio.eprintln("bloodline: $path: ${kind.message()}"); 2 } },
+            std.Malformed { .. } => { if short { say("can't check"); 0 } else { std.sys.Stdio.eprintln("bloodline: a file that should be text isn't"); 2 } },
         }
     }
 }

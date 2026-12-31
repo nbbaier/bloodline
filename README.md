@@ -17,6 +17,7 @@ blood build -o ~/.local/bin/bloodline
 
 ```sh
 bloodline status
+bloodline status --short    # or -s
 bloodline fix ~/.zshenv
 bloodline apply --dry-run    # or -n
 bloodline apply
@@ -24,6 +25,24 @@ bloodline apply
 
 `status` lists links that need attention, then uncommitted changes and unpushed commits. It changes
 nothing. It exits 0 when every link is right, 1 when one needs attention, and 2 when it couldn't check.
+
+`status --short` (`-s`) prints one line of counts for a shell prompt — links that need attention,
+uncommitted changes and unpushed commits — leaving out any that are zero, and prints nothing when
+all are zero. It always exits 0, so a prompt never drops its output, and prints `can't check` when
+it couldn't read anything to report. Its counts come from the same place as `status`, so the two
+can't disagree: `2 links, 1 uncommitted, 3 unpushed`.
+
+Neither form counts edits inside a submodule, since those can't be committed from the dotfiles
+repository; a submodule moved to a different commit still counts.
+
+For a Starship prompt, a custom module that disappears when there is nothing to report:
+
+```toml
+[custom.bloodline]
+command = "bloodline status --short"
+when = true
+format = '([\[dotfiles: $output\]]($red) )'
+```
 
 | Word | Meaning |
 | --- | --- |

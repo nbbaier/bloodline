@@ -284,5 +284,71 @@ printf 'nonsense' >> "$R/bloodline.toml"; before=$(tree)
 run status; ok 'a broken config stops everything' '[ $rc = 2 ] && [[ $out == *"bloodline.toml line"* ]] && [ "$before" = "$(tree)" ]'
 run apply; ok 'apply rejects an invalid config before changing anything' '[ $rc = 2 ] && [[ $out == *"bloodline.toml line"* ]] && [ "$before" = "$(tree)" ]'
 
+# `status --short`: one line for a shell prompt, silent when all is well.
+homes=''
+cant="can't check"
+new_home() { sh=$(mktemp -d); homes="$homes $sh"; export HOME="$sh/home" XDG_STATE_HOME="$sh/state"; unset DOTFILES XDG_CONFIG_HOME; mkdir -p "$HOME"; SR="$HOME/.dotfiles"; }
+srun() { out=$("$bin" "$@" </dev/null 2>"$sh/err"); rc=$?; err=$(cat "$sh/err"); }
+sok() { if eval "$2"; then pass=$((pass + 1)); else fail=$((fail + 1)); printf 'FAIL %s (exit %s)\nstdout: %s\nstderr: %s\n' "$1" "$rc" "$out" "$err"; fi; }
+
+new_home
+mkdir -p "$SR/config"; printf '[[link]]\nfrom = "config"\nto = "~/.config"\n' > "$SR/bloodline.toml"; echo one > "$SR/config/f"
+git -C "$SR" init -q -b main; git -C "$SR" config user.name t; git -C "$SR" config user.email t@example.com
+git -C "$SR" add -A; git -C "$SR" commit -qm start
+mkdir -p "$HOME/.config"; ln -sf "$SR/config/f" "$HOME/.config/f"
+before=$(tree)
+idx=$(cksum "$SR/.git/index")
+srun status --short
+sok 'status --short prints nothing and exits 0 when all is well' '[ $rc = 0 ] && [ -z "$out" ] && [ -z "$err" ]'
+sok 'status --short changes nothing, including the git index' '[ "$before" = "$(tree)" ] && [ "$idx" = "$(cksum "$SR/.git/index")" ]'
+srun status -s
+sok 'status -s is the same short form' '[ $rc = 0 ] && [ -z "$out" ] && [ -z "$err" ]'
+
+rm "$HOME/.config/f"
+srun status --short
+sok 'status --short leaves out zeros and uses the singular' '[ $rc = 0 ] && [ "$out" = "1 link" ] && [ -z "$err" ]'
+ln -sf "$SR/config/f" "$HOME/.config/f"; echo two > "$SR/config/g"; git -C "$SR" add -A; git -C "$SR" commit -qm g
+ln -sf "$SR/config/g" "$HOME/.config/g"; rm "$HOME/.config/f" "$HOME/.config/g"
+srun status --short
+sok 'status --short uses the plural for two links' '[ $rc = 0 ] && [ "$out" = "2 links" ] && [ -z "$err" ]'
+
+git init -q --bare "$sh/remote.git"; git -C "$SR" remote add origin "$sh/remote.git"; git -C "$SR" push -q -u origin main
+for n in 1 2 3; do echo "$n" >> "$SR/config/f"; git -C "$SR" commit -qam "c$n"; done
+echo dirty >> "$SR/config/g"; ln -sf "$SR/config/f" "$HOME/.config/f"
+srun status --short
+sok 'status --short reports links, uncommitted and unpushed on one line' '[ $rc = 0 ] && [ "$out" = "1 link, 1 uncommitted, 3 unpushed" ] && [ -z "$err" ]'
+
+printf 'nonsense' >> "$SR/bloodline.toml"
+srun status --short
+sok 'status --short says cannot check on a broken config, nothing on stderr' '[ $rc = 0 ] && [ "$out" = "$cant" ] && [ -z "$err" ]'
+srun status
+sok 'plain status still explains a broken config and exits 2' '[ $rc = 2 ] && [ -z "$out" ] && [[ $err == *"bloodline.toml line"* ]]'
+export DOTFILES="$sh/none"
+srun status --short
+sok 'status --short says cannot check on a missing repository' '[ $rc = 0 ] && [ "$out" = "$cant" ] && [ -z "$err" ]'
+
+# A submodule: edits inside aren't counted, but a submodule moved to a new commit is.
+unset DOTFILES; new_home
+mkdir -p "$SR/config"; printf '[[link]]\nfrom = "config"\nto = "~/.config"\n' > "$SR/bloodline.toml"; echo one > "$SR/config/f"
+git -C "$SR" init -q -b main; git -C "$SR" config user.name t; git -C "$SR" config user.email t@example.com
+git -C "$SR" add -A; git -C "$SR" commit -qm start
+mkdir -p "$HOME/.config"; ln -sf "$SR/config/f" "$HOME/.config/f"
+SSR="$sh/subsrc"; mkdir -p "$SSR"; git -C "$SSR" init -q -b main
+git -C "$SSR" config user.name t; git -C "$SSR" config user.email t@example.com
+echo sub > "$SSR/subfile"; git -C "$SSR" add -A; git -C "$SSR" commit -qm sub
+git -C "$SR" -c protocol.file.allow=always submodule add -q "$SSR" sub
+git -C "$SR" commit -qm "add submodule"
+echo dirty >> "$SR/sub/subfile"
+srun status
+sok 'plain status ignores an edit inside a submodule' '[ $rc = 0 ] && [[ $out == *"1 link is in place"* ]] && [[ $out != *uncommitted* ]] && [ -z "$err" ]'
+srun status --short
+sok 'status --short ignores an edit inside a submodule' '[ $rc = 0 ] && [ -z "$out" ] && [ -z "$err" ]'
+git -C "$SR/sub" add -A; git -C "$SR/sub" commit -qm moved
+srun status
+sok 'plain status counts a submodule moved to a new commit' '[ $rc = 0 ] && [[ $out == *"1 uncommitted change"* ]]'
+srun status --short
+sok 'status --short counts a submodule moved to a new commit' '[ $rc = 0 ] && [ "$out" = "1 uncommitted" ] && [ -z "$err" ]'
+rm -rf $homes
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
