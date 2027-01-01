@@ -74,7 +74,7 @@ line, and `command` prints what is installed now:
 ```toml
 [[packages]]
 file = "packages/uvfile"
-command = "uv tool list | grep -v '^-' | cut -d' ' -f1"
+command = "uv tool list | sed '/^-/d' | cut -d' ' -f1"
 ```
 
 The command runs with `bash` and `pipefail`, from the repository root. The lists are compared as sets of

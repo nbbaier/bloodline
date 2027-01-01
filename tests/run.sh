@@ -143,6 +143,10 @@ run add "$HOME/.config/litecli/history"; ok 'add refuses to overwrite a reposito
 rm "$HOME/.config/litecli/history"; rmdir "$HOME/.config/litecli"
 mkdir -p "$HOME/Library/Preferences"; echo x > "$HOME/Library/Preferences/a.plist"
 run add "$HOME/Library/Preferences/a.plist"; ok 'add refuses a preference file' '[ $rc = 2 ] && [[ $out == *defaults* ]] && [ ! -L "$HOME/Library/Preferences/a.plist" ]'
+echo ds > "$HOME/.DS_Store"; before=$(tree)
+run add "$HOME/.DS_Store"; ok 'add refuses a .DS_Store file, which bloodline never lists' '[ $rc = 2 ] && [[ $out == *".DS_Store"* ]] && [ "$before" = "$(tree)" ]' 
+run add "$HOME/.foorc2" --as misc/.DS_Store; ok 'add refuses --as naming a .DS_Store file' '[ $rc = 2 ]' 
+rm "$HOME/.DS_Store"
 rm "$HOME/Library/Preferences/a.plist"
 run add "$HOME/.zshenv"; ok 'add refuses what is already managed' '[ $rc = 2 ] && [ -L "$HOME/.zshenv" ]'
 run add "$R/README.md"; ok 'add refuses a file inside the repository' '[ $rc = 2 ]'
@@ -495,6 +499,16 @@ srun status
 sok 'plain status counts a submodule moved to a new commit' '[ $rc = 0 ] && [[ $out == *"1 uncommitted change"* ]]'
 srun status --short
 sok 'status --short counts a submodule moved to a new commit' '[ $rc = 0 ] && [ "$out" = "1 uncommitted" ] && [ -z "$err" ]'
+
+# One repository file or folder linked at two targets must not stop add.
+new_home
+mkdir -p "$SR/config" "$SR/zsh"; echo one > "$SR/config/f"; echo z > "$SR/zsh/rc"
+printf '[[link]]\nfrom = "config"\nto = "~/.config"\n\n[[link]]\nfrom = "config"\nto = "~/mirror"\n\n[[link]]\nfrom = "zsh/rc"\nto = "~/.zshrc"\n\n[[link]]\nfrom = "zsh/rc"\nto = "~/.zshrc2"\n' > "$SR/bloodline.toml"
+git -C "$SR" init -q -b main
+srun apply; sok 'apply links one source at two targets' '[ $rc = 0 ] && [ -L "$HOME/mirror/f" ] && [ -L "$HOME/.zshrc2" ]'
+echo rc > "$HOME/.foorc"
+srun add "$HOME/.foorc"; sok 'add works when sources are linked at two targets' '[ $rc = 0 ] && [ "$(readlink "$HOME/.foorc")" = "$SR/home/.foorc" ]'
+srun status; sok 'status is clean after that add' '[ $rc = 0 ]'
 rm -rf $homes
 
 if bash "$(dirname "$0")/undo.sh" "$bin"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi

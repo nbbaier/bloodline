@@ -326,5 +326,26 @@ ok 'retention keeps the newest log even when old' '[ $rc = 0 ] && [ -f "$latest"
 ok 'retention clears old backups and keeps retained-run backups' '[ ! -e "$S/backups/000-old" ] && [ -f "$S/backups/000-new/file" ] && [ -f "$S/backups/$id/file" ]'
 ok 'retention unlinks but never follows state symlinks' '[ ! -L "$S/backups/000-link" ] && [ ! -e "$S/backups/000-tree" ] && [ "$(cat "$top/outside/file")" = safe ]'
 
+# A whole-folder link split into one link per file leaves a filled folder where the link was.
+new_case
+printf '[[link]]\nfrom = "dir"\nto = "~/d"\nwhole = true\n' >"$R/bloodline.toml"
+run apply
+printf '[[link]]\nfrom = "dir"\nto = "~/d"\n' >"$R/bloodline.toml"
+run apply
+ok 'split a whole-folder link into file links' '[ $rc = 0 ] && [ -d "$HOME/d" ] && [ ! -L "$HOME/d" ] && [ -L "$HOME/d/k" ]'
+run undo --dry-run
+ok 'dry run accepts the folder that replaced the whole-folder link' '[ $rc = 0 ] && [ -L "$HOME/d/k" ]'
+run undo
+printf '[[link]]\nfrom = "dir"\nto = "~/d"\nwhole = true\n' >"$R/bloodline.toml"
+ok 'undo puts the whole-folder link back' '[ $rc = 0 ] && [ "$(readlink "$HOME/d")" = "$R/dir" ] && [ "$(tree | grep -c "^\./d")" = 1 ]'
+new_case
+printf '[[link]]\nfrom = "dir"\nto = "~/d"\nwhole = true\n' >"$R/bloodline.toml"
+run apply
+printf '[[link]]\nfrom = "dir"\nto = "~/d"\n' >"$R/bloodline.toml"
+run apply
+echo mine >"$HOME/d/extra"
+run undo
+ok 'undo still refuses when the new folder holds something else' '[ $rc = 1 ] && [[ $out == *"changed since"* ]] && [ -L "$HOME/d/k" ] && [ -f "$HOME/d/extra" ]'
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

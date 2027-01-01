@@ -162,13 +162,19 @@ priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) ->
     let dest = std.path.join(at.repo, place.file)
     if kind_at(dest)?.is_some() { fail Stop { msg: "the repository already has ${place.file}" } }
     check_dest_parents(dest, place.file, at)?
+    // repo_files never lists these, so an entry for one would match nothing and break every command.
+    if place.file == ".DS_Store" || place.file.ends_with("/.DS_Store") { fail Stop { msg: "bloodline skips .DS_Store files, so ${place.file} can't be managed" } }
     if is_ignored(at.repo, place.file)? { fail Stop { msg: "the repository's .gitignore covers ${place.file}, so it would never be saved" } }
     check_secrets(path, live.bytes, args.allow_secrets, at.home)?
     let text = if place.needs_entry { with_entry(config_text, place.file, name) } else { config_text.clone() }
     // Check that the result still links the file back to its old path before touching anything.
     let files: Vec<str> = [place.file.clone()]
-    for w in wanted { if !w.whole { files.push(std.path.relative(at.repo, w.source)) } }
-    for e in entries { if e.whole { files.push(e.from.clone()) } }
+    // One repository file can be linked at several targets, so list each file once.
+    for w in wanted {
+        let file = std.path.relative(at.repo, w.source)
+        if !w.whole && !files.contains(file) { files.push(file) }
+    }
+    for e in entries { if e.whole && !files.contains(e.from) { files.push(e.from.clone()) } }
     let after = expand(parse_config(text, at.home)?.links, files, at.repo)?
     let lands = false
     for w in after { if w.target == path && w.source == dest { lands = true } }

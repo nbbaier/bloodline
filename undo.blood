@@ -453,6 +453,8 @@ priv fn covered_by_later(step: Step, index: u64, log: RunLog) -> bool needs { st
         let later = log.steps[i]
         if later.path != step.path { continue }
         if (later.kind == "create" || later.kind == "replace" || later.kind == "exchange") && node_matches(step.path, later.after)? { return true }
+        // A folder made at this path has since been filled by the same run, so compare its contents.
+        if created_dir_ok(later, log)? { return true }
         if (later.kind == "remove" || later.kind == "move") && node_matches(step.path, missing())? { return true }
     }
     false
