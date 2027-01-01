@@ -1,7 +1,7 @@
 namespace bloodline
 
 test "add places a file under the most specific linked folder, else under home/" {
-    let entries = parse_config(CONFIG, "/h")?
+    let entries = parse_config(CONFIG, "/h")?.links
     assert place_for("/h/.config/a", .None, entries, "/h")? == Placement { file: "config/a", needs_entry: false }
     // A whole-folder entry doesn't claim files; the file-by-file folder above it does.
     assert place_for("/h/.config/kar/k.json", .None, entries, "/h")? == Placement { file: "config/kar/k.json", needs_entry: false }
@@ -13,7 +13,7 @@ test "add places a file under the most specific linked folder, else under home/"
 }
 
 test "--as picks a place inside the repository and nothing else" {
-    let entries = parse_config(CONFIG, "/h")?
+    let entries = parse_config(CONFIG, "/h")?.links
     assert place_for("/h/x", .Some("misc/f"), entries, "/h")? == Placement { file: "misc/f", needs_entry: true }
     assert place_for("/h/x", .Some("a/../b"), entries, "/h")? == Placement { file: "b", needs_entry: true }
     for bad in ["/abs", "../up", "..", ".", "~x", "", "a\nb", ".git", ".git/hooks/x", ".GIT/hooks/x", "sub/.Git/x"] {

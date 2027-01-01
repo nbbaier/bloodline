@@ -121,6 +121,7 @@ echo rc > "$HOME/.foorc"
 run add "$HOME/.foorc"
 ok 'add elsewhere moves the file under home/ and appends an entry, keeping comments' '[ $rc = 0 ] && [ "$(readlink "$HOME/.foorc")" = "$R/home/.foorc" ] && [ "$(cat "$R/home/.foorc")" = rc ] && grep -q "# keep this comment" "$R/bloodline.toml" && [ "$(tail -2 "$R/bloodline.toml" | head -1)" = "from = \"home/.foorc\"" ] && grep -Fxq "$HOME/.foorc" "$S/links"'
 run status; ok 'status is clean after add with a new entry' '[ $rc = 0 ]'
+run undo; ok 'undo stops after an add instead of reversing an older run' '[ $rc = 2 ] && [[ $out == *"made by add"* && $out == *"nothing was changed"* ]] && [ -L "$HOME/.foorc" ]'
 echo 'token = "abcd1234efgh5678"' > "$HOME/.barrc"
 before=$(tree)
 run add "$HOME/.barrc"

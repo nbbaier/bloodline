@@ -197,7 +197,8 @@ value.
 
 The file is moved, linked back and added to the record. If a step fails, `add` puts the file back
 without overwriting anything new and undoes what it wrote. It exits 0 on success and 2 on a refusal
-or error. It does not commit the added file.
+or error. It does not commit the added file. `undo` does not reverse an `add`, and after one it stops
+rather than reversing an older run.
 
 ## bloodline.toml
 

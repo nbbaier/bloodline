@@ -138,7 +138,7 @@ priv fn take_in(path: str, dest: str, live: Version, config_path: str, config_te
     write_record(links, at)?
 }
 
-priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
+priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Stop, std.sys.IoError, std.Malformed } {
     let path = full_path(args.file, at.home)?
     let name = tilde(path, at.home)
     for w in wanted {
@@ -157,7 +157,7 @@ priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) ->
     let live = version(path)?
     let config_path = std.path.join(at.repo, "bloodline.toml")
     let config_text = std.sys.Fs.read_text(config_path)?
-    let entries = parse_config(config_text, at.home)?
+    let entries = parse_config(config_text, at.home)?.links
     let place = place_for(path, args.place, entries, at.home)?
     let dest = std.path.join(at.repo, place.file)
     if kind_at(dest)?.is_some() { fail Stop { msg: "the repository already has ${place.file}" } }
@@ -169,10 +169,15 @@ priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) ->
     let files: Vec<str> = [place.file.clone()]
     for w in wanted { if !w.whole { files.push(std.path.relative(at.repo, w.source)) } }
     for e in entries { if e.whole { files.push(e.from.clone()) } }
-    let after = expand(parse_config(text, at.home)?, files, at.repo)?
+    let after = expand(parse_config(text, at.home)?.links, files, at.repo)?
     let lands = false
     for w in after { if w.target == path && w.source == dest { lands = true } }
     if !lands { fail Stop { msg: "bloodline.toml would link ${place.file} somewhere other than $name. Pass --as to put it elsewhere" } }
+    // An empty log marks this add as the latest change, so `undo` stops here instead of reversing an
+    // older run. A failed add discards it.
+    std.sys.Fs.make_dir_all(at.state)?
+    let j = Journal.begin("add", at, stamp())?
+    errdefer j.finish_quiet(at)
     take_in(path, dest, live, config_path, config_text, text, place.needs_entry, record, at)?
     say("Moved $name to ${place.file} and linked it back.")
     0
