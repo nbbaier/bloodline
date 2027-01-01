@@ -1,0 +1,698 @@
+/// The crash-safe record of changes, and reversing the latest record.
+namespace bloodline
+
+priv const LOG_VERSION: u64 = 2
+priv const MONTH_NS: i64 = 2_592_000_000_000_000
+
+/// A file's content is hashed; a link keeps its exact, possibly relative, target. `empty` also
+/// makes a file newly put in a created folder count as a change to that folder.
+@derive(std.Json)
+pub struct Node {
+    pub kind: str
+    pub mode: u16 = 0
+    pub data: str = ""
+    pub empty: bool = false
+}
+
+/// `other` is the backup for `move` and `exchange`. Record steps keep the record text so their
+/// additions and removals can be reversed without discarding links adopted by a later no-op apply.
+@derive(std.Json)
+pub struct Step {
+    pub kind: str
+    pub path: str
+    pub other: str = ""
+    pub before: Node
+    pub after: Node
+    pub before_text: str = ""
+    pub after_text: str = ""
+}
+
+@derive(std.Json)
+priv struct LogHeader {
+    pub version: u64
+    pub command: str
+    pub id: str
+}
+
+pub struct RunLog {
+    pub version: u64
+    pub command: str
+    pub id: str
+    pub undoing: bool = false
+    pub steps: Vec<Step>
+}
+
+pub struct Journal {
+    pub log: RunLog
+    pub file: str
+    pub state: str
+}
+
+priv fn tell(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe("$text\n") ?? false
+}
+
+priv fn missing() -> Node { Node { kind: "missing" } }
+
+priv fn fingerprint(bytes: [u8]) -> str {
+    let out = ""
+    for b in std.hash.blake3(bytes) { out.push("$b.") }
+    out
+}
+
+pub fn file_node(bytes: [u8], mode: u16) -> Node {
+    Node { kind: "file", mode: mode & 0o7777, data: fingerprint(bytes) }
+}
+
+pub fn link_node(to: str) -> Node { Node { kind: "link", data: to.clone() } }
+
+pub fn dir_node(mode: u16, empty: bool) -> Node { Node { kind: "dir", mode: mode & 0o7777, empty } }
+
+pub fn snapshot(path: str) -> Node needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(kind) = kind_at(path)? else { return missing() }
+    match kind {
+        .File => file_node(std.sys.Fs.read(path)?, std.sys.Fs.lstat(path)?.mode),
+        .Symlink => link_node(std.sys.Fs.read_link(path)?),
+        .Dir => dir_node(std.sys.Fs.lstat(path)?.mode, std.sys.Fs.list(path)?.is_empty()),
+        .Other => Node { kind: "other" },
+    }
+}
+
+priv fn node_matches(path: str, expected: Node) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = snapshot(path)?
+    if now.kind != expected.kind || now.empty != expected.empty { return false }
+    if expected.mode != 0 && now.mode != expected.mode { return false }
+    // A staged file may have only been partly written when the process stopped. It is inside this
+    // run's own backup folder, so any regular file there is safe to discard during undo.
+    if expected.kind == "file" && expected.data != "*" && now.data != expected.data { return false }
+    if expected.kind == "link" && now.data != expected.data { return false }
+    true
+}
+
+priv fn write_header(j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = LogHeader { version: LOG_VERSION, command: j.log.command.clone(), id: j.log.id.clone() }
+    std.sys.Fs.write(j.file, std.bytes.of_str("${std.json.encode(header)}\n"))?
+}
+
+priv fn Journal.add(mut j: Journal, step: Step) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // One append per intent keeps the cost independent of the number of earlier steps. A process
+    // killed during this write can leave a torn last line, which read_log ignores.
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(j.file), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(step)}\n"))?
+    j.log.steps.push(step.clone())
+}
+
+priv fn run_number(n: u64) -> str {
+    let text = "$n"
+    while text.len() < 20 { text = "0$text" }
+    text
+}
+
+priv fn log_sequence(name: str) -> u64 {
+    if !name.ends_with(".json") { return 0 }
+    let dash = name.find("-") catch { NotFound { .. } => return 0 }
+    std.num.parse_u64(name[0..dash]) ?? 0
+}
+
+/// Allocate the order independently of the clock, time zone and process id. Burning a number when
+/// a process stops is fine; reusing one is not. The lock also covers two concurrent invocations.
+priv fn next_sequence(at: Places) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let path = "${at.state}/run-sequence"
+    let lock = std.sys.Fs.lock_path(path)?
+    defer lock.release()
+    let last = if kind_at(path)?.is_some() {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        std.num.parse_u64(text.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Stop { msg: "the run sequence at $path isn't valid" }
+        }
+    } else { 0 }
+    // Deleting the counter must not restart numbering while older logs still exist.
+    for entry in std.sys.Fs.list("${at.state}/runs")? {
+        if entry.kind is .File {
+            let n = log_sequence(entry.name)
+            if n > last { last = n }
+        }
+    }
+    if last == std.u64.MAX { fail Stop { msg: "the run sequence at $path is exhausted" } }
+    let next = last + 1
+    std.sys.Fs.write(path, std.bytes.of_str("$next\n"))?
+    next
+}
+
+pub fn Journal.begin(command: str, at: Places, stamp: str) -> Journal needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let root = "${at.state}/runs"
+    std.sys.Fs.make_dir_all(root)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let sequence = next_sequence(at)?
+    let id = "${run_number(sequence)}-$stamp-$pid-$nonce"
+    while kind_at("$root/$id.json")?.is_some() { id = "${run_number(next_sequence(at)?)}-$stamp-$pid-$nonce" }
+    let j = Journal {
+        log: RunLog { version: LOG_VERSION, command: command.clone(), id: id.clone(), steps: [] },
+        file: "$root/$id.json",
+        state: at.state.clone(),
+    }
+    write_header(j)?
+    j
+}
+
+pub fn Journal.note_create(mut j: Journal, path: str, after: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.add(Step { kind: "create", path: path.clone(), before: missing(), after: after.clone() })?
+}
+
+pub fn Journal.symlink(mut j: Journal, source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.note_create(target, link_node(source))?
+    std.sys.Fs.symlink(source, target)?
+}
+
+pub fn Journal.create_dir(mut j: Journal, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.note_create(path, dir_node(0, true))?
+    std.sys.Fs.create_dir(path)?
+}
+
+pub fn Journal.remove(mut j: Journal, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.add(Step { kind: "remove", path: path.clone(), before: snapshot(path)?, after: missing() })?
+    std.sys.Fs.remove(path)?
+}
+
+pub fn Journal.replace_link(mut j: Journal, source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.add(Step { kind: "replace", path: target.clone(), before: snapshot(target)?, after: link_node(source) })?
+}
+
+pub fn Journal.rename(mut j: Journal, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.add(Step { kind: "move", path: from.clone(), other: to.clone(), before: snapshot(from)?, after: missing() })?
+    std.sys.Fs.rename(from, to)?
+}
+
+pub fn Journal.exchange(mut j: Journal, source: str, staged: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.add(Step {
+        kind: "exchange",
+        path: source.clone(),
+        other: staged.clone(),
+        before: snapshot(source)?,
+        after: snapshot(staged)?,
+    })?
+    std.sys.Fs.exchange(staged, source)?
+}
+
+priv fn record_entries(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") { if line.starts_with("/") { out.push(line.clone()) } }
+    out
+}
+
+priv fn additions(before: Vec<str>, after: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in after { if !before.contains(path) && !out.contains(path) { out.push(path.clone()) } }
+    out
+}
+
+pub fn Journal.write_record(mut j: Journal, before: Option<str>, after: str, at: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${at.state}/links"
+    let old_entries = record_entries(before ?? "")
+    let new_entries = record_entries(after)
+    let added = additions(old_entries, new_entries)
+    let removed = additions(new_entries, old_entries)
+    if !added.is_empty() || !removed.is_empty() {
+        let old = if before.is_some() { snapshot(path)? } else { missing() }
+        j.add(Step {
+            kind: "record",
+            path: path.clone(),
+            before: old.clone(),
+            after: file_node(std.bytes.of_str(after), old.mode),
+            before_text: (before ?? "").clone(),
+            after_text: after.clone(),
+        })?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(after))?
+}
+
+/// Create each missing folder separately so undo never removes a folder that was already there.
+pub fn make_dirs(mut j: Journal, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing_dirs: Vec<str> = []
+    let d = dir.clone()
+    while d != "/" && kind_at(d)?.is_none() {
+        missing_dirs.push(d.clone())
+        d = std.path.parent(d) ?? "/"
+    }
+    let i = missing_dirs.len()
+    while i > 0 {
+        i -= 1
+        j.create_dir(missing_dirs[i])?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Where { Before, After, Repair, Drift }
+
+priv struct Changed { path: str }
+
+priv fn contains_all(haystack: Vec<str>, needles: Vec<str>) -> bool {
+    for path in needles { if !haystack.contains(path) { return false } }
+    true
+}
+
+priv fn record_where(step: Step) -> Where needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = step.path
+    let .Some(kind) = kind_at(path)? else {
+        return if step.before.kind == "missing" { .Before } else { .Drift }
+    }
+    if !(kind is .File) { return .Drift }
+    let stat = std.sys.Fs.lstat(path)?
+    let now = record_entries(std.sys.Fs.read_text(path)?)
+    let before = record_entries(step.before_text)
+    let after = record_entries(step.after_text)
+    let added = additions(before, after)
+    let removed = additions(after, before)
+    let has_added = contains_all(now, added)
+    let has_removed = contains_all(now, removed)
+    let lacks_added = added.all({ path => !now.contains(path) })
+    let lacks_removed = removed.all({ path => !now.contains(path) })
+    if has_added && lacks_removed && (step.after.mode == 0 || stat.mode & 0o7777 == step.after.mode) { return .After }
+    if lacks_added && has_removed && (step.before.mode == 0 || stat.mode & 0o7777 == step.before.mode) { return .Before }
+    .Drift
+}
+
+priv fn step_where(step: Step, at: Places, repair: bool) -> Where needs { std.sys.Fs } fails { std.sys.IoError, Stop, std.Malformed } {
+    match step.kind {
+        "create" | "replace" => {
+            if node_matches(step.path, step.after)? { .After }
+            else if node_matches(step.path, step.before)? { .Before }
+            else { .Drift }
+        },
+        "remove" => {
+            if node_matches(step.path, step.after)? { return .After }
+            if node_matches(step.path, step.before)? { return .Before }
+            // mkdir is followed by chmod. If undo stopped between them, finish only that chmod;
+            // before an undo has started, the same mismatch is treated as newer content instead.
+            if repair && step.before.kind == "dir" {
+                let expected = step.before.clone()
+                expected.mode = 0
+                if node_matches(step.path, expected)? { return .Repair }
+            }
+            .Drift
+        },
+        "move" => {
+            if node_matches(step.path, missing())? && node_matches(step.other, step.before)? { .After }
+            else if node_matches(step.path, step.before)? && node_matches(step.other, missing())? { .Before }
+            else { .Drift }
+        },
+        "exchange" => {
+            if node_matches(step.path, step.after)? && node_matches(step.other, step.before)? { .After }
+            else if node_matches(step.path, step.before)? && (node_matches(step.other, step.after)? || node_matches(step.other, missing())?) { .Before }
+            else { .Drift }
+        },
+        "record" => record_where(step)?,
+        _ => fail Stop { msg: "the change log has an unknown step at ${step.path}" },
+    }
+}
+
+/// `path` is under `state`, and none of its parents is a link. This check is repeated before every
+/// cleanup operation; a link itself is unlinked, never traversed.
+priv fn safe_parent(path: str, state: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.path.is_abs(path) || std.path.normalize(path) != path || !is_under(path, state) || !(kind_at(state)? is .Some(k) && k is .Dir) { return false }
+    let parent = std.path.parent(path) ?? "/"
+    let rel = if parent == state { "" } else { parent[state.len() + 1..parent.len()].clone() }
+    let d = state.clone()
+    if rel.is_empty() { return true }
+    for part in std.text.split(rel, "/") {
+        d = std.path.join(d, part)
+        if !(kind_at(d)? is .Some(k) && k is .Dir) { return false }
+    }
+    true
+}
+
+priv fn check_state_path(path: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    if !safe_parent(path, state)? { fail Stop { msg: "refusing to use a path linked out of $state" } }
+}
+
+priv fn remove_tree(path: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    if !safe_parent(path, state)? { fail Stop { msg: "refusing to clean a path linked out of $state" } }
+    let .Some(kind) = kind_at(path)? else { return }
+    if kind is .Dir {
+        if !safe_parent(path, state)? { fail Stop { msg: "refusing to clean a path linked out of $state" } }
+        for entry in std.sys.Fs.list(path)? { remove_tree(std.path.join(path, entry.name), state)? }
+    }
+    if !safe_parent(path, state)? { fail Stop { msg: "refusing to clean a path linked out of $state" } }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn remove_state_file(path: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    if kind_at(path)?.is_some() {
+        check_state_path(path, state)?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn discard(j: Journal) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let backups = "${j.state}/backups/${j.log.id}"
+    if kind_at(backups)?.is_some() { remove_tree(backups, j.state)? }
+    remove_state_file(j.file, j.state)?
+    remove_state_file("${j.file}.undoing", j.state)?
+}
+
+priv fn has_effects(log: RunLog, at: Places) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Stop, std.Malformed } {
+    // Record-only adoption is deliberately not an undoable run. Once undoing starts, `undoing`
+    // itself keeps the log selected until record restoration and cleanup have both finished.
+    for step in log.steps { if step.kind != "record" && step_where(step, at, log.undoing)? != .Before { return true } }
+    false
+}
+
+pub fn Journal.finish(j: Journal, at: Places) needs { std.sys.Fs } fails { std.sys.IoError, Stop, std.Malformed } {
+    if !has_effects(j.log, at)? { discard(j)? }
+}
+
+pub fn Journal.finish_quiet(j: Journal, at: Places) -> bool needs { std.sys.Fs } {
+    try { j.finish(at)?; true } catch { std.sys.IoError { .. } | Stop { .. } | std.Malformed { .. } => false }
+}
+
+priv fn old(path: str, now: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.modified.ns < now - MONTH_NS
+}
+
+/// Delete expired logs and backups, including timestamped backups from before logs existed. The
+/// newest log and everything belonging to retained logs are kept regardless of their age.
+pub fn clear_old(at: Places) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    if kind_at(at.state)?.is_none() { return }
+    if !safe_parent("${at.state}/x", at.state)? { fail Stop { msg: "the state folder must be a real folder, not a link" } }
+    let now = std.sys.Clock.wall().ns
+    let runs = "${at.state}/runs"
+    let keep: Set<str> = Set.new()
+    if kind_at(runs)?.is_some() {
+        if !(kind_at(runs)? is .Some(k) && k is .Dir) { fail Stop { msg: "$runs must be a real folder" } }
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(runs)? {
+            if entry.kind is .File && entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+        }
+        names.sort_by_key { name => name.clone() }
+        let latest = names.get_cloned(names.len().saturating_sub(1)) ?? ""
+        for name in names {
+            let path = "$runs/$name"
+            let id = name[0..name.len() - 5].clone()
+            if name == latest || !old(path, now)? {
+                keep.insert(id)
+            } else {
+                remove_state_file(path, at.state)?
+                remove_state_file("$path.undoing", at.state)?
+            }
+        }
+    }
+    let backups = "${at.state}/backups"
+    if kind_at(backups)?.is_none() { return }
+    if !(kind_at(backups)? is .Some(k) && k is .Dir) { fail Stop { msg: "$backups must be a real folder" } }
+    for entry in std.sys.Fs.list(backups)? {
+        let path = std.path.join(backups, entry.name)
+        if !keep.contains(entry.name) && old(path, now)? { remove_tree(path, at.state)? }
+    }
+}
+
+priv fn drift_paths(step: Step) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad: Vec<str> = []
+    if step.kind == "move" {
+        if !node_matches(step.path, missing())? && !node_matches(step.path, step.before)? { bad.push(step.path.clone()) }
+        if !node_matches(step.other, missing())? && !node_matches(step.other, step.before)? { bad.push(step.other.clone()) }
+    } else if step.kind == "exchange" {
+        if !node_matches(step.path, step.after)? && !node_matches(step.path, step.before)? { bad.push(step.path.clone()) }
+        if !node_matches(step.other, step.before)? && !node_matches(step.other, step.after)? && !node_matches(step.other, missing())? { bad.push(step.other.clone()) }
+    } else {
+        bad.push(step.path.clone())
+    }
+    bad
+}
+
+/// A created folder may still hold entries made by later steps in this run, but nothing else.
+priv fn created_contents(dir: str, log: RunLog) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let found = false
+        let child_is_dir = false
+        for step in log.steps {
+            if step.kind == "create" && step.path == path {
+                found = true
+                child_is_dir = step.after.kind == "dir"
+            }
+        }
+        if !found || (child_is_dir && !(entry.kind is .Dir)) { return false }
+        if child_is_dir && !created_contents(path, log)? { return false }
+    }
+    true
+}
+
+priv fn created_dir_ok(step: Step, log: RunLog) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if step.kind != "create" || step.after.kind != "dir" || !(kind_at(step.path)? is .Some(k) && k is .Dir) { return false }
+    if step.after.mode != 0 && std.sys.Fs.lstat(step.path)?.mode & 0o7777 != step.after.mode { return false }
+    created_contents(step.path, log)?
+}
+
+/// Before undo starts, a later step can still occupy an earlier step's path. Reversing that later
+/// step first produces the state this step expects. This includes a leftover folder replaced by a
+/// link, not just a backup move followed by link creation.
+priv fn covered_by_later(step: Step, index: u64, log: RunLog) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if step.kind == "move" && !node_matches(step.other, step.before)? { return false }
+    for i in index + 1..log.steps.len() {
+        let later = log.steps[i]
+        if later.path != step.path { continue }
+        if (later.kind == "create" || later.kind == "replace" || later.kind == "exchange") && node_matches(step.path, later.after)? { return true }
+        if (later.kind == "remove" || later.kind == "move") && node_matches(step.path, missing())? { return true }
+    }
+    false
+}
+
+priv fn changed_paths(log: RunLog, at: Places) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Stop, std.Malformed } {
+    let out: Vec<str> = []
+    let i = log.steps.len()
+    while i > 0 {
+        i -= 1
+        let step = log.steps[i]
+        if step_where(step, at, log.undoing)? == .Drift && !created_dir_ok(step, log)? && !covered_by_later(step, i, log)? {
+            for path in drift_paths(step)? { if !out.contains(path) { out.push(path.clone()) } }
+        }
+    }
+    out
+}
+
+priv fn log_problem(path: str) -> Stop {
+    Stop { msg: "can't read the change log at $path. Remove that file to give up undoing that run" }
+}
+
+priv fn read_log(path: str) -> RunLog needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail log_problem(path) }
+    // Lossy decoding also covers a stop partway through a multi-byte character in the final line.
+    let lines = std.text.split(std.text.from_utf8_lossy(bytes), "\n")
+    if lines.is_empty() { fail log_problem(path) }
+    let header = std.json.decode<LogHeader>(lines[0]) catch { std.json.Bad { .. } => fail log_problem(path) }
+    if header.version != LOG_VERSION { fail Stop { msg: "the change log at $path has an unsupported version. Remove that file to give up undoing that run" } }
+    let steps: Vec<Step> = []
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        let step = std.json.decode<Step>(lines[i]) catch {
+            // Only the final line can have been torn by a stop during append.
+            std.json.Bad { .. } => if i == lines.len() - 1 { continue } else { fail log_problem(path) }
+        }
+        steps.push(step)
+    }
+    RunLog {
+        version: header.version,
+        command: header.command,
+        id: header.id,
+        undoing: kind_at("$path.undoing")?.is_some(),
+        steps,
+    }
+}
+
+priv fn valid_log_path(path: str) -> bool { std.path.is_abs(path) && path != "/" && std.path.normalize(path) == path }
+
+priv fn validate_log(log: RunLog, at: Places) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let backups = "${at.state}/backups/${log.id}"
+    for step in log.steps {
+        if !valid_log_path(step.path) { fail Stop { msg: "the change log ${log.id} has an unsafe path" } }
+        if is_at_or_under(step.path, at.state) {
+            if step.kind == "record" {
+                if step.path != "${at.state}/links" { fail Stop { msg: "the change log ${log.id} has an unsafe record path" } }
+            } else if step.kind != "create" || step.after.kind != "file" || step.after.data != "*" || !is_under(step.path, backups) {
+                fail Stop { msg: "the change log ${log.id} has an unsafe state path" }
+            }
+        }
+        if is_at_or_under(step.path, at.state) && kind_at(step.path)?.is_some() { check_state_path(step.path, at.state)? }
+        if (step.kind == "move" || step.kind == "exchange") && (!valid_log_path(step.other) || !is_under(step.other, backups)) {
+            fail Stop { msg: "the change log ${log.id} has an unsafe backup path" }
+        }
+        if (step.kind == "move" || step.kind == "exchange") && kind_at(step.other)?.is_some() { check_state_path(step.other, at.state)? }
+    }
+}
+
+priv fn latest_log(at: Places) -> Option<RunLog> needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let runs = "${at.state}/runs"
+    if kind_at(runs)?.is_none() { return .None }
+    if !(kind_at(runs)? is .Some(k) && k is .Dir) { fail Stop { msg: "$runs must be a real folder, not a link" } }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(runs)? {
+        if entry.name.ends_with(".json") {
+            if !(entry.kind is .File) { fail Stop { msg: "a change log in $runs is not a regular file" } }
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by_key { name => name.clone() }
+    let .Some(name) = names.get_cloned(names.len().saturating_sub(1)) else { return .None }
+    let id = name[0..name.len() - 5]
+    let log = read_log("$runs/$name")?
+    if log.id != id { fail Stop { msg: "the change log at $runs/$name has the wrong id. Remove that file to give up undoing that run" } }
+    validate_log(log, at)?
+    // Even a run with nothing left to reverse is selected and discarded. Skipping straight to an
+    // older run would undo two runs after the user asked only once.
+    .Some(log)
+}
+
+priv fn chmod(path: str, expected: Node) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    if expected.mode == 0 { return }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    if std.sys.Fs.stat_fd(fd)?.kind != .Dir { fail Stop { msg: "$path changed while bloodline was running" } }
+    std.sys.set_file_mode(fd, expected.mode.to_u32())?
+}
+
+/// A failed leftover cleanup recreates folders in one call. Put their logged permissions back too.
+pub fn Journal.restore_dirs(j: Journal, top: str) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    for step in j.log.steps {
+        if step.kind == "remove" && step.before.kind == "dir" && is_at_or_under(step.path, top) && kind_at(step.path)? is .Some(k) && k is .Dir {
+            chmod(step.path, step.before)?
+        }
+    }
+}
+
+priv fn reverse_step(step: Step, at: Places) needs { std.sys.Fs } fails { std.sys.IoError, Stop, std.Malformed } {
+    match step.kind {
+        "create" => {
+            if is_at_or_under(step.path, at.state) { check_state_path(step.path, at.state)? }
+            std.sys.Fs.remove(step.path)?
+        },
+        "remove" => {
+            if step.before.kind == "link" {
+                std.sys.Fs.symlink(step.before.data, step.path)?
+            } else if step.before.kind == "dir" {
+                std.sys.Fs.create_dir_mode(step.path, if step.before.mode == 0 { 0o777 } else { step.before.mode.to_u32() })?
+                chmod(step.path, step.before)?
+            } else {
+                fail Stop { msg: "the change log can't restore ${step.path}" }
+            }
+        },
+        "replace" => {
+            if step.before.kind != "link" { fail Stop { msg: "the change log can't restore ${step.path}" } }
+            // Use the same atomic replacement as apply, so an interruption leaves either link.
+            let (pid, nonce) = std.sys.Fs.temp_seed(step.path)
+            let tmp = std.path.join(std.path.parent(step.path) ?? "/", ".bloodline-undo-$pid-$nonce")
+            std.sys.Fs.symlink(step.before.data, tmp)?
+            std.sys.Fs.rename(tmp, step.path) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Fs.remove(tmp)?
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+        },
+        "move" => {
+            check_state_path(step.other, at.state)?
+            std.sys.Fs.rename(step.other, step.path)?
+        },
+        "exchange" => {
+            check_state_path(step.other, at.state)?
+            std.sys.Fs.exchange(step.other, step.path)?
+        },
+        "record" => {
+            check_state_path(step.path, at.state)?
+            let current = record_entries(std.sys.Fs.read_text(step.path)?)
+            let before = record_entries(step.before_text)
+            let after = record_entries(step.after_text)
+            let added = additions(before, after)
+            let removed = additions(after, before)
+            let restored = current.clone()
+            let i = restored.len()
+            while i > 0 {
+                i -= 1
+                if added.contains(restored[i]) { let _ = restored.remove(i) ?? "" }
+            }
+            for path in removed { if !restored.contains(path) { restored.push(path.clone()) } }
+            if step.before.kind == "missing" && restored.is_empty() {
+                std.sys.Fs.remove(step.path)?
+            } else {
+                // Keep the record's established writer, including its order and duplicate handling.
+                write_record(restored, at)?
+            }
+        },
+        _ => fail Stop { msg: "the change log has an unknown step" },
+    }
+}
+
+priv fn describe_undo(step: Step, at: Places, dry_run: bool) -> str {
+    let prefix = if dry_run { "Would " } else { "" }
+    if step.kind == "create" || (step.kind == "record" && step.before.kind == "missing") {
+        "${prefix}remove ${tilde(step.path, at.home)}"
+    } else {
+        "${prefix}put back ${tilde(step.path, at.home)}"
+    }
+}
+
+priv fn perform(log: RunLog, at: Places, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, Changed, std.Malformed } {
+    let i = log.steps.len()
+    while i > 0 {
+        i -= 1
+        let step = log.steps[i].clone()
+        let where = step_where(step, at, log.undoing)?
+        // A dry run doesn't really remove later creations, so accept their logged presence too.
+        if where == .Drift && dry_run && (created_dir_ok(step, log)? || covered_by_later(step, i, log)?) { where = .After }
+        if where == .Drift { fail Changed { path: step.path } }
+        if where == .Before { continue }
+        tell(describe_undo(step, at, dry_run))
+        if where == .Repair {
+            if !dry_run { chmod(step.path, step.before)? }
+            continue
+        }
+        if !dry_run { reverse_step(step, at)? }
+    }
+    if dry_run { return 0 }
+    discard(Journal { log: log.clone(), file: "${at.state}/runs/${log.id}.json", state: at.state.clone() })?
+    0
+}
+
+pub fn undo(at: Places, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, std.Malformed } {
+    let .Some(log) = latest_log(at)? else {
+        tell("Nothing to undo.")
+        return 0
+    }
+    if log.command == "add" {
+        std.sys.Stdio.eprintln("bloodline: the latest change was made by add. Use 'bloodline forget' instead; nothing was changed")
+        return 2
+    }
+    if log.command != "apply" && log.command != "fix" { fail Stop { msg: "the latest change log can't be undone" } }
+    let changed = changed_paths(log, at)?
+    if !changed.is_empty() {
+        for path in changed { std.sys.Stdio.eprintln("bloodline: ${tilde(path, at.home)} changed since the ${log.command} run") }
+        std.sys.Stdio.eprintln("bloodline: nothing was changed")
+        return 1
+    }
+    let nothing = !has_effects(log, at)?
+    if dry_run {
+        if nothing { tell("The latest ${log.command} run has nothing left to undo.") }
+        perform(log, at, true) catch {
+            Changed { path } => {
+                std.sys.Stdio.eprintln("bloodline: ${tilde(path, at.home)} changed while undo was running; nothing was changed")
+                return 1
+            },
+            _ => ?,
+        }
+        tell("Dry run: nothing was changed.")
+        return 0
+    }
+    // Once an undo starts, even a failure during final cleanup must select this log again rather
+    // than accidentally undoing an older run on retry.
+    log.undoing = true
+    std.sys.Fs.write("${at.state}/runs/${log.id}.json.undoing", [])?
+    perform(log, at, false) catch {
+        Changed { path } => {
+            std.sys.Stdio.eprintln("bloodline: ${tilde(path, at.home)} changed while undo was running. Run it again")
+            return 1
+        },
+        _ => ?,
+    }
+    if nothing { tell("The latest ${log.command} run had nothing left to undo; its log was discarded.") }
+    0
+}

@@ -15,6 +15,7 @@ blood build -o ~/.local/bin/bloodline
 
 `bloodline` looks for the repository at `$DOTFILES`, or `~/.dotfiles`.
 
+<!-- CLI command list from Verb in main.blood -->
 ```sh
 bloodline status
 bloodline status --short    # or -s
@@ -22,6 +23,8 @@ bloodline status --packages
 bloodline fix ~/.zshenv
 bloodline apply --dry-run    # or -n
 bloodline apply
+bloodline undo --dry-run     # or -n
+bloodline undo
 ```
 
 `status` lists links that need attention, then uncommitted changes and unpushed commits. It changes
@@ -129,11 +132,12 @@ links. When a whole folder should be linked and the existing folder holds only l
 repository, it saves the folder under `backups/` in the state folder before linking it.
 It checks each path again before changing it. An identical file is moved to `backups/` and
 compared once more before it is linked; if it changed in the meantime, it is put back and `apply`
-stops.
+stops. That backup is kept for up to 30 days for undo, so private file contents can remain there.
 
 The state folder is `~/.local/state/bloodline`, or `$XDG_STATE_HOME/bloodline` if set. Backups are
 moved there, so it must be on the same volume as the paths being backed up, including the
-repository file for `fix --keep live`.
+repository file for `fix --keep live`. The state folder itself must be a real directory, not a
+symlink.
 Its `links` file records links made by `apply` or `fix` and links `apply` found already correct, including ones
 you made by hand. After a rename or config change, `apply` removes a leftover only if it still
 points into the repository. Leftovers don't count as conflicts: a link or folder that is only in
@@ -144,6 +148,31 @@ the folders they check and leave them alone.
 
 `apply` exits 0 on success. An invalid config or an error during the run exits 2. If a step fails
 partway through, `apply` saves its progress. Resolve the problem and run it again to finish.
+
+### Undo
+
+<!-- undo and retention behavior from undo.blood, with journaling in link.blood and fix.blood -->
+`undo` reverses the latest logged `apply` or `fix`, including a run that failed partway. Running it
+again reverses the run before that. It prints what it puts back and does not ask for confirmation.
+`undo --dry-run` (`-n`) prints the same plan without changing anything. There is no redo and no way
+to choose an older run or a single path.
+
+Before changing anything, `undo` checks every path from the run. If a file, link, folder or the
+repository copy replaced by `fix --keep live` has changed since, it lists those paths, changes
+nothing and exits 1. It checks each path again before restoring it. If `undo` itself fails partway,
+resolve the problem and run `undo` again to finish the same run. Undoing a committed `fix --keep
+live` leaves the old content as an uncommitted change; it never changes Git history. Journal appends
+survive process termination but are not synced after every step. A power loss can lose recent
+entries, leaving an interrupted run impossible to undo completely.
+
+A successful undo exits 0, as does finding nothing to undo. An error exits 2. Only `apply` and `fix`
+can be undone: when the latest change was made by `add`, `undo` points to `bloodline forget` and
+exits 2 without touching an older run. Git covers `save`. Runs from before change logs existed
+can't be undone.
+
+`apply` and `fix` clear change logs and backups older than 30 days, including backups from before
+logging existed. The latest run is always kept whatever its age. Cleanup stays inside bloodline's
+state folder and does not follow links out of it.
 
 ## bloodline.toml
 

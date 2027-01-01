@@ -35,7 +35,7 @@ pub struct Places {
     pub home: str
     pub repo: str
     pub repo_real: str
-    /// `~/.local/state/bloodline`: the record of links made, and backups.
+    /// `~/.local/state/bloodline`: the record of links made, change logs, and backups.
     pub state: str
 }
 

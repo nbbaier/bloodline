@@ -1,0 +1,213 @@
+namespace bloodline
+
+priv fn undo_at() -> Places { Places { home: "/h", repo: "/h/.dotfiles", repo_real: "/h/.dotfiles", state: "/h/.local/state/bloodline" } }
+
+priv fn undo_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "undo restores links, an identical file, a folder and the record" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/f", "one")?
+        undo_put("/h/.dotfiles/old", "old")?
+        undo_put("/h/.dotfiles/tree/k", "child")?
+        undo_put("/h/moved", "placeholder")?
+        std.sys.Fs.remove("/h/moved")?
+        std.sys.Fs.symlink("/h/.dotfiles/old", "/h/moved")?
+        undo_put("/h/same", "one")?
+        std.sys.Fs.make_dir_all("/h/whole")?
+        std.sys.Fs.symlink("/h/.dotfiles/tree/k", "/h/whole/k")?
+        std.sys.Fs.symlink("/h/.dotfiles/gone", "/h/left")?
+        let record: Vec<str> = ["/h/left"]
+        std.sys.Fs.make_dir_all(at.state)?
+        write_record(record, at)?
+        let wanted: Vec<Wanted> = [
+            Wanted { source: "/h/.dotfiles/f", target: "/h/a/new" },
+            Wanted { source: "/h/.dotfiles/f", target: "/h/moved" },
+            Wanted { source: "/h/.dotfiles/f", target: "/h/same" },
+            Wanted { source: "/h/.dotfiles/tree", target: "/h/whole", whole: true },
+        ]
+        let plan = make_plan(wanted, record, at)?
+        assert plan.conflicts() == 0
+        carry_out(plan, record, at, "s")?
+        assert std.sys.Fs.read_link("/h/a/new")? == "/h/.dotfiles/f"
+        assert std.sys.Fs.read_link("/h/moved")? == "/h/.dotfiles/f"
+        assert std.sys.Fs.read_link("/h/same")? == "/h/.dotfiles/f"
+        assert std.sys.Fs.read_link("/h/whole")? == "/h/.dotfiles/tree"
+        assert !std.sys.Fs.exists("/h/left")?
+
+        assert undo(at, true)? == 0
+        assert std.sys.Fs.read_link("/h/a/new")? == "/h/.dotfiles/f"
+        assert std.sys.Fs.read_link("/h/whole")? == "/h/.dotfiles/tree"
+        assert undo(at, false)? == 0
+        assert kind_at("/h/a")?.is_none()
+        assert std.sys.Fs.read_link("/h/moved")? == "/h/.dotfiles/old"
+        assert std.sys.Fs.read_text("/h/same")? == "one" && kind_at("/h/same")? is .Some(k) && k is .File
+        assert std.sys.Fs.read_link("/h/whole/k")? == "/h/.dotfiles/tree/k"
+        assert std.sys.Fs.read_link("/h/left")? == "/h/.dotfiles/gone"
+        assert read_record(at)? == record
+        assert undo(at, false)? == 0
+    }
+}
+
+test "two undos walk back two runs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/one", "one")?
+        undo_put("/h/.dotfiles/two", "two")?
+        let first = Wanted { source: "/h/.dotfiles/one", target: "/h/f" }
+        carry_out(make_plan([first], [], at)?, [], at, "s")?
+        let second = Wanted { source: "/h/.dotfiles/two", target: "/h/f" }
+        let record = read_record(at)?
+        carry_out(make_plan([second], record, at)?, record, at, "s")?
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/two"
+        assert undo(at, false)? == 0
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/one"
+        assert undo(at, false)? == 0
+        assert kind_at("/h/f")?.is_none()
+        assert undo(at, false)? == 0
+    }
+}
+
+test "a no-op adoption is preserved while the previous run is undone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/a", "a")?
+        undo_put("/h/.dotfiles/b", "b")?
+        let a = Wanted { source: "/h/.dotfiles/a", target: "/h/a" }
+        carry_out(make_plan([a.clone()], [], at)?, [], at, "s")?
+        std.sys.Fs.symlink("/h/.dotfiles/b", "/h/b")?
+        let b = Wanted { source: "/h/.dotfiles/b", target: "/h/b" }
+        let record = read_record(at)?
+        carry_out(make_plan([a, b], record, at)?, record, at, "s")?
+        assert read_record(at)? == ["/h/a", "/h/b"]
+        assert undo(at, false)? == 0
+        assert kind_at("/h/a")?.is_none()
+        assert std.sys.Fs.read_link("/h/b")? == "/h/.dotfiles/b"
+        assert read_record(at)? == ["/h/b"]
+    }
+}
+
+test "undo keep live and keep repo restores both versions" {
+    for keep in [true, false] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let at = undo_at()
+            let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+            undo_put(w.source, "repo")?
+            undo_put(w.target, "live")?
+            let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+            let _ = repair(w, files, keep, [], at, "s")?
+            assert std.sys.Fs.read_text(w.source)? == if keep { "live" } else { "repo" }
+            assert std.sys.Fs.read_link(w.target)? == w.source
+            assert undo(at, false)? == 0
+            assert std.sys.Fs.read_text(w.source)? == "repo"
+            assert std.sys.Fs.read_text(w.target)? == "live" && kind_at(w.target)? is .Some(k) && k is .File
+            assert read_record(at)?.is_empty()
+        }
+    }
+}
+
+test "a changed path or an edited repository file stops the whole undo" {
+    for repository in [false, true] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let at = undo_at()
+            let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+            undo_put(w.source, "repo")?
+            undo_put(w.target, "live")?
+            let files = review(Item { wanted: w.clone(), state: .Replaced }, at)?
+            let _ = repair(w, files, true, [], at, "s")?
+            if repository { undo_put(w.source, "edited")? } else { std.sys.Fs.remove(w.target)?; undo_put(w.target, "edited")? }
+            let before = std.sys.Fs.read_text("${at.state}/links")?
+            assert undo(at, false)? == 1
+            assert std.sys.Fs.read_text("${at.state}/links")? == before
+            if repository {
+                assert std.sys.Fs.read_text(w.source)? == "edited" && std.sys.Fs.read_link(w.target)? == w.source
+                assert std.sys.Stdio.Capture.stderr_text()?.contains(tilde(w.source, at.home))
+            } else {
+                assert std.sys.Fs.read_text(w.target)? == "edited"
+                assert std.sys.Stdio.Capture.stderr_text()?.contains(tilde(w.target, at.home))
+            }
+        }
+    }
+}
+
+test "a pending intent is safe whether its operation ran or not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        let first = Journal.begin("apply", at, "s")?
+        first.note_create("/h/f", link_node("/h/.dotfiles/f"))?
+        // A stop before the syscall leaves only the intent, which is not a change to undo.
+        assert undo(at, false)? == 0
+        let second = Journal.begin("apply", at, "s")?
+        second.note_create("/h/f", link_node("/h/.dotfiles/f"))?
+        // A stop after the syscall has the same pending intent, but disk proves the link was made.
+        std.sys.Fs.symlink("/h/.dotfiles/f", "/h/f")?
+        assert undo(at, false)? == 0
+        assert kind_at("/h/f")?.is_none()
+    }
+}
+
+test "a torn final intent is ignored" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        let j = Journal.begin("apply", at, "s")?
+        j.note_create("/h/f", link_node("/h/.dotfiles/f"))?
+        std.sys.Fs.symlink("/h/.dotfiles/f", "/h/f")?
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(j.file), .Append)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("{\"kind\":"))?
+        assert undo(at, false)? == 0
+        assert kind_at("/h/f")?.is_none()
+    }
+}
+
+test "an unsafe backup path in a log is refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/f", "one")?
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        carry_out(make_plan([w], [], at)?, [], at, "s")?
+        let .Some(log) = latest_log(at)? else { fail Stop { msg: "missing log" } }
+        let path = "${at.state}/runs/${log.id}.json"
+        let lines = std.text.split(std.sys.Fs.read_text(path)?, "\n")
+        let step = std.json.decode<Step>(lines[1])?
+        step.other = "/outside"
+        // Use a move step with a path outside this run's backup folder.
+        step.kind = "move"
+        std.sys.write_text(path, "${lines[0]}\n${std.json.encode(step)}\n")?
+        let refused = try { let _ = undo(at, false)?; false } catch { Stop { msg } => msg.contains("unsafe backup"), _ => ? }
+        assert refused && std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f"
+    }
+}
+
+test "a backup folder linked out of state is never followed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/f", "one")?
+        undo_put("/h/f", "one")?
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        carry_out(make_plan([w], [], at)?, [], at, "s")?
+        let .Some(log) = latest_log(at)? else { fail Stop { msg: "missing log" } }
+        let backups = "${at.state}/backups/${log.id}"
+        std.sys.Fs.rename(backups, "/h/outside")?
+        std.sys.Fs.symlink("/h/outside", backups)?
+        let refused = try { let _ = undo(at, false)?; false } catch { Stop { msg } => msg.contains("linked out"), _ => ? }
+        assert refused && std.sys.Fs.read_text("/h/outside/f")? == "one"
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f"
+    }
+}
+
+test "an add entry stops at forget without undoing an older run" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/f", "one")?
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        carry_out(make_plan([w], [], at)?, [], at, "s")?
+        let _ = Journal.begin("add", at, "t")?
+        assert undo(at, false)? == 2
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodline forget")
+    }
+}
