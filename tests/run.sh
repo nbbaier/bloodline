@@ -648,14 +648,43 @@ ok 'forget accepts a relative path with spaces' '[ $rc = 0 ] && [ ! -L "$HOME/Li
 run status
 ok 'status exits 0 after forgetting a path with spaces' '[ $rc = 0 ]'
 
-# Refuses if forgetting would leave bloodline.toml with no [[link]] entries or an empty folder entry.
+# Forgetting the last file under a folder linked file by file removes that now-empty folder entry and keeps surrounding comments.
+mkdir -p "$FR/cfg/app"
+printf 'b = 1\n' > "$FR/cfg/app/b.conf"
+cat >> "$FR/bloodline.toml" <<'T'
+
+# comment above cfg
+[[link]] # cfg entry
+from = "cfg"
+to = "~/.cfg"
+# trailing comment
+T
+run apply
+ok 'apply links the single file under the cfg folder entry' '[ $rc = 0 ] && [ "$(readlink "$HOME/.cfg/app/b.conf")" = "$FR/cfg/app/b.conf" ]'
+cat > "$sh/expected-last.toml" <<'T'
+# top comment
+[[link]]
+from = "config"
+to = "~/.config"
+
+# comment above zshenv
+
+# comment above cfg
+# trailing comment
+T
+run forget "$HOME/.cfg/app/b.conf"
+ok 'forget of last file under a folder entry restores file, removes now-empty entry and keeps comments byte-for-byte' '[ $rc = 0 ] && [ ! -L "$HOME/.cfg/app/b.conf" ] && [ "$(cat "$HOME/.cfg/app/b.conf")" = "b = 1" ] && [ ! -e "$FR/cfg" ] && cmp -s "$FR/bloodline.toml" "$sh/expected-last.toml" && ! grep -Fxq "$HOME/.cfg/app/b.conf" "$FS/links" && [[ $out == *"now-empty entry for cfg"* ]]'
+run status
+ok 'status exits 0 after forgetting the last file under a folder entry' '[ $rc = 0 ]'
+
+# Refuses if forgetting would leave bloodline.toml with no [[link]] entries.
 rm "$HOME/.config/git/config" "$FR/config/git/config" "$HOME/.config/curlrc" "$FR/config/curlrc" "$HOME/.config/.curlrc" "$FR/config/.curlrc"
 rmdir "$FR/config/git"
 run apply
-ok 'prepare single-file folder entry for refusal check' '[ $rc = 0 ]'
+ok 'prepare single remaining [[link]] entry for refusal check' '[ $rc = 0 ]'
 before=$(tree)
 run forget "$HOME/.config/top.toml"
-ok 'forget refuses when leaving a folder entry with no files' '[ $rc = 2 ] && [ -L "$HOME/.config/top.toml" ] && [ "$before" = "$(tree)" ]'
+ok 'forget refuses when removing the now-empty entry would leave no [[link]] entries' '[ $rc = 2 ] && [[ $out == *"no [[link]]"* ]] && [ -L "$HOME/.config/top.toml" ] && [ "$before" = "$(tree)" ]'
 
 # Partway failures put everything back.
 if [ "$(id -u)" != 0 ]; then

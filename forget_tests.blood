@@ -38,11 +38,47 @@ test "without_entry handles first, middle, last, whole, CRLF, packages and comme
     assert refused.contains("edit bloodline.toml by hand")
 }
 
-test "own_entry tells individual and whole entries apart from folder-covered files" {
+test "entry_to_remove tells own, folder-covered, and last-file folder entries apart" {
     let entries = parse_config(CONFIG, "/h")?.links
-    assert own_entry(entries, Wanted { source: "/r/z/.zshenv", target: "/h/.zshenv" }, "/r") == .Some(2)
-    assert own_entry(entries, Wanted { source: "/r/config/kar", target: "/h/.config/kar", whole: true }, "/r") == .Some(1)
-    assert own_entry(entries, Wanted { source: "/r/config/a", target: "/h/.config/a" }, "/r") == .None
+    let files: Vec<str> = ["config/a", "config/b", "config/kar/k.json", "z/.zshenv"]
+    assert entry_to_remove(entries, Wanted { source: "/r/z/.zshenv", target: "/h/.zshenv" }, files, "/r") == .Own { index: 2 }
+    assert entry_to_remove(entries, Wanted { source: "/r/config/kar", target: "/h/.config/kar", whole: true }, files, "/r") == .Own { index: 1 }
+    assert entry_to_remove(entries, Wanted { source: "/r/config/a", target: "/h/.config/a" }, files, "/r") == .Keep
+    // When it is the last file under a folder entry, that folder entry is removed too.
+    let folder_cfg = "[[link]]\nfrom = 'cfg'\nto = '~/.config'\n\n[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+    let folder_entries = parse_config(folder_cfg, "/h")?.links
+    let last_files: Vec<str> = ["cfg/app/b.conf", "z/.zshenv"]
+    assert entry_to_remove(folder_entries, Wanted { source: "/r/cfg/app/b.conf", target: "/h/.config/app/b.conf" }, last_files, "/r") == .EmptyFolder { index: 0, from: "cfg" }
+}
+
+test "forgetting the last file under a folder entry removes only that entry and keeps surrounding comments" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        let config_path = "${at.repo}/bloodline.toml"
+        let config_text = "# header\n# comment above cfg\n[[link]] # cfg inline\nfrom = 'cfg'\nto = '~/.config'\n\n# comment above zshenv\n[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+        let expected = "# header\n# comment above cfg\n\n# comment above zshenv\n[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+        put(config_path, config_text)?
+        put("${at.repo}/z/.zshenv", "export Z=1")?
+        let source = "${at.repo}/cfg/app/b.conf"
+        let target = "/h/.config/app/b.conf"
+        put(source, "b = 1")?
+        std.sys.Fs.make_dir_all("/h/.config/app")?
+        std.sys.Fs.symlink(source, target)?
+        std.sys.Fs.make_dir_all(at.state)?
+        write_record([target.clone(), "/h/.zshenv"], at)?
+        let w = Wanted { source, target }
+        let repo_all: Vec<str> = ["cfg/app/b.conf", "z/.zshenv"]
+        let entries = parse_config(config_text, at.home)?.links
+        assert entry_to_remove(entries, w, repo_all, at.repo) == .EmptyFolder { index: 0, from: "cfg" }
+        let edited = without_entry(config_text, 0)?
+        assert edited == expected
+        check_after_forget(edited, w, repo_all, at)?
+        take_out(w, w.source, version(w.target)?, version(w.source)?, config_path, config_text, edited, true, read_record(at)?, at)?
+        assert kind_at(w.target)? is .Some(k) && k is .File && std.sys.Fs.read_text(w.target)? == "b = 1"
+        assert !std.sys.Fs.exists("${at.repo}/cfg")?
+        assert std.sys.Fs.read_text(config_path)? == expected
+        assert read_record(at)? == ["/h/.zshenv"]
+    }
 }
 
 test "check_after_forget rejects configs that still link the path or become invalid" {

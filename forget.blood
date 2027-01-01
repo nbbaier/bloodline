@@ -71,15 +71,35 @@ pub fn without_entry(text: str, index: u64) -> str fails { Stop } {
     out.into_str_lossy()
 }
 
-/// The index of `w`'s own `[[link]]` entry in `entries`, or `.None` when a file-by-file folder
-/// entry covers `w`.
-pub fn own_entry(entries: Vec<Entry>, w: Wanted, repo: str) -> Option<u64> {
+/// What `forget` needs to remove from `bloodline.toml`, if anything.
+@derive(Eq, Show)
+pub enum ConfigEdit {
+    Keep
+    Own { index: u64 }
+    EmptyFolder { index: u64, from: str }
+}
+
+/// Decides whether `bloodline.toml` should stay as it is, drop `w`'s own `[[link]]`, or drop
+/// the covering folder's `[[link]]` because `w` was its last file.
+pub fn entry_to_remove(entries: Vec<Entry>, w: Wanted, repo_all: Vec<str>, repo: str) -> ConfigEdit {
     let rel = std.path.relative(repo, w.source)
     for i in 0..entries.len() {
         let e = entries[i]
-        if e.whole == w.whole && e.from == rel && e.to == w.target { return .Some(i) }
+        if e.whole == w.whole && e.from == rel && e.to == w.target { return .Own { index: i } }
     }
-    .None
+    let best: Option<u64> = .None
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.whole || !is_under(rel, e.from) { continue }
+        if best is .Some(b) && entries[b].from.len() >= e.from.len() { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .Keep }
+    let from = entries[i].from
+    for f in repo_all {
+        if f != rel && is_at_or_under(f, from) { return .Keep }
+    }
+    .EmptyFolder { index: i, from: from.clone() }
 }
 
 /// Check that the edited config still parses, expands cleanly without the forgotten file(s), and
@@ -225,23 +245,24 @@ priv fn forget(plan: Plan, wanted: Vec<Wanted>, record: Vec<str>, at: Places, ar
     let link_ver = version(path)?
     let link_raw = std.sys.Fs.read_link(path)?
     let saved = version(w.source)?
-    let entry_index = own_entry(entries, w, at.repo)
-    let edits_config = entry_index.is_some()
-    let edited_text = match entry_index {
-        .Some(i) => without_entry(config_text, i)?,
-        .None => config_text.clone(),
+    let repo_all = repo_files(at.repo)?
+    let config_edit = entry_to_remove(entries, w, repo_all, at.repo)
+    let edits_config = !(config_edit is .Keep)
+    let edited_text = match config_edit {
+        .Keep => config_text.clone(),
+        .Own { index } | .EmptyFolder { index, .. } => without_entry(config_text, index)?,
     }
-    check_after_forget(edited_text, w, repo_files(at.repo)?, at)?
+    check_after_forget(edited_text, w, repo_all, at)?
     // An empty log marks this forget as the latest change, so `undo` stops here instead of
     // reversing an older run. A failed forget discards it.
     std.sys.Fs.make_dir_all(at.state)?
     let j = Journal.begin("forget", at, stamp())?
     errdefer j.finish_quiet(at)
     take_out(w, link_raw, link_ver, saved, config_path, config_text, edited_text, edits_config, record, at)?
-    if edits_config {
-        say("Moved $rel_source back to $name and removed its entry from bloodline.toml.")
-    } else {
-        say("Moved $rel_source back to $name. bloodline.toml was not changed.")
+    match config_edit {
+        .Keep => say("Moved $rel_source back to $name. bloodline.toml was not changed."),
+        .Own { .. } => say("Moved $rel_source back to $name and removed its entry from bloodline.toml."),
+        .EmptyFolder { from, .. } => say("Moved $rel_source back to $name and removed the now-empty entry for $from from bloodline.toml."),
     }
     0
 }

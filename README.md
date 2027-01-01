@@ -247,8 +247,9 @@ paths and paths starting with `~/`.
 
 - If the file has its own `[[link]]`, only that entry's own lines (including comments on the same
   line) are deleted from `bloodline.toml`; comment lines above it and all other text stay untouched.
-- If the file is covered by a folder linked file by file, `bloodline.toml` is not changed. Only one
-  file at a time can be forgotten; a folder path there is refused.
+- If the file is covered by a folder linked file by file, `bloodline.toml` is not changed unless it
+  was the last file under that folder entry, in which case only that entry's own lines are deleted.
+  Only one file at a time can be forgotten; a folder path there is refused.
 - For a folder linked with `whole = true`, passing the folder path restores the real folder with
   all its contents and deletes its entry. A file inside that folder is refused; forget the folder,
   or remove `whole = true` and run `bloodline apply` first.
