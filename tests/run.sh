@@ -85,7 +85,7 @@ ok 'the suggested fix runs as printed with spaces in HOME, shows the diff and st
 ok 'status changes nothing, including the git index' '[ "$before" = "$(tree)" ] && [ "$index" = "$(cksum "$R/.git/index")" ]'
 echo x >> "$R/README.md"
 run status; ok 'uncommitted changes' '[[ $out == *"1 uncommitted change in"* ]]'
-run add; ok 'there is no add' '[ $rc != 0 ] && [ -f "$T" ] && [ ! -L "$T" ]'
+run add "$T"; ok 'add refuses a path that is already managed' '[ $rc = 2 ] && [ -f "$T" ] && [ ! -L "$T" ]'
 before=$(tree)
 run apply -n; ok 'dry run lists both conflicts without writing' '[ $rc = 1 ] && [[ $out == *"replaced   ~/.config/topgrade.toml"* && $out == *"elsewhere  ~/.zshenv"* ]] && [ "$before" = "$(tree)" ]'
 run apply; ok 'conflicts prevent all changes' '[ $rc = 1 ] && [[ $out == *"2 paths need"* ]] && [ "$before" = "$(tree)" ]'
@@ -109,6 +109,75 @@ run apply; ok 'a blocked parent stops the whole plan' '[ $rc = 1 ] && [[ $out ==
 run fix "$code/snippets/a.json" --keep repo; ok 'fix explains a blocked parent' '[ $rc = 2 ] && [[ $out == *"not a folder"* ]] && [ "$before" = "$(tree)" ]'
 rm "$code/snippets"
 run apply; ok 'missing parent folders are made' '[ $rc = 0 ] && [ "$(readlink "$code/snippets/a.json")" = "$R/apps/vscode/snippets/a.json" ]'
+
+# Adding files.
+mkdir -p "$HOME/.config/new app"; echo hi > "$HOME/.config/new app/c.toml"; chmod 755 "$HOME/.config/new app/c.toml"
+config_sum=$(cksum "$R/bloodline.toml")
+run add "$HOME/.config/new app/c.toml"
+ok 'add under a linked folder keeps permissions, links back and leaves the config alone' '[ $rc = 0 ] && [ "$(readlink "$HOME/.config/new app/c.toml")" = "$R/config/new app/c.toml" ] && [ -x "$R/config/new app/c.toml" ] && [ "$config_sum" = "$(cksum "$R/bloodline.toml")" ] && grep -Fxq "$HOME/.config/new app/c.toml" "$S/links"'
+run status; ok 'status is clean after add under a linked folder' '[ $rc = 0 ]'
+printf '# keep this comment\n' >> "$R/bloodline.toml"
+echo rc > "$HOME/.foorc"
+run add "$HOME/.foorc"
+ok 'add elsewhere moves the file under home/ and appends an entry, keeping comments' '[ $rc = 0 ] && [ "$(readlink "$HOME/.foorc")" = "$R/home/.foorc" ] && [ "$(cat "$R/home/.foorc")" = rc ] && grep -q "# keep this comment" "$R/bloodline.toml" && [ "$(tail -2 "$R/bloodline.toml" | head -1)" = "from = \"home/.foorc\"" ] && grep -Fxq "$HOME/.foorc" "$S/links"'
+run status; ok 'status is clean after add with a new entry' '[ $rc = 0 ]'
+run undo; ok 'undo stops after an add instead of reversing an older run' '[ $rc = 2 ] && [[ $out == *"made by add"* && $out == *"nothing was changed"* ]] && [ -L "$HOME/.foorc" ]'
+echo 'token = "abcd1234efgh5678"' > "$HOME/.barrc"
+before=$(tree)
+run add "$HOME/.barrc"
+ok 'add refuses a secret without printing it' '[ $rc = 2 ] && [ ! -L "$HOME/.barrc" ] && [[ $out != *abcd1234* ]] && [ "$before" = "$(tree)" ]'
+run add "$HOME/.barrc" --allow-secrets --as misc/barrc
+ok 'add allows a made-up secret when told, and --as picks the place' '[ $rc = 0 ] && [ "$(readlink "$HOME/.barrc")" = "$R/misc/barrc" ] && grep -q abcd1234 "$R/misc/barrc"'
+run status; ok 'status is clean after add --as' '[ $rc = 0 ]'
+echo outside > "$top/outside-file"
+run add "$top/outside-file"; ok 'add refuses a file outside the home folder without --as' '[ $rc = 2 ] && [[ $out == *"--as"* ]] && [ ! -L "$top/outside-file" ]'
+run add "$top/outside-file" --as misc/outside
+ok 'add --as takes a file outside the home folder' '[ $rc = 0 ] && [ "$(readlink "$top/outside-file")" = "$R/misc/outside" ]'
+run status; ok 'status is clean after add of a file outside home' '[ $rc = 0 ]'
+echo 'home/.ignored' >> "$R/.gitignore"
+echo x > "$HOME/.ignored"
+run add "$HOME/.ignored"; ok 'add refuses a file Git would ignore at its new place' '[ $rc = 2 ] && [[ $out == *".gitignore"* ]] && [ ! -L "$HOME/.ignored" ] && [ ! -e "$R/home/.ignored" ]'
+rm "$HOME/.ignored"
+mkdir -p "$HOME/.config/litecli"; echo x > "$HOME/.config/litecli/history"
+run add "$HOME/.config/litecli/history"; ok 'add refuses to overwrite a repository file' '[ $rc = 2 ] && [ ! -L "$HOME/.config/litecli/history" ]'
+rm "$HOME/.config/litecli/history"; rmdir "$HOME/.config/litecli"
+mkdir -p "$HOME/Library/Preferences"; echo x > "$HOME/Library/Preferences/a.plist"
+run add "$HOME/Library/Preferences/a.plist"; ok 'add refuses a preference file' '[ $rc = 2 ] && [[ $out == *defaults* ]] && [ ! -L "$HOME/Library/Preferences/a.plist" ]'
+rm "$HOME/Library/Preferences/a.plist"
+run add "$HOME/.zshenv"; ok 'add refuses what is already managed' '[ $rc = 2 ] && [ -L "$HOME/.zshenv" ]'
+run add "$R/README.md"; ok 'add refuses a file inside the repository' '[ $rc = 2 ]'
+run add "$HOME/.no-such-file"; ok 'add refuses a missing file' '[ $rc = 2 ]'
+ln -s /elsewhere "$HOME/.linkrc"
+run add "$HOME/.linkrc"; ok 'add refuses a link' '[ $rc = 2 ] && [ -L "$HOME/.linkrc" ]'
+rm "$HOME/.linkrc"
+run add "$HOME/.config"; ok 'add refuses a folder' '[ $rc = 2 ]'
+run add "$HOME/.foorc" --as ../outside; ok 'add refuses --as outside the repository' '[ $rc = 2 ] && [ -L "$HOME/.foorc" ]'
+run add "$HOME/.foorc" --as /absolute; ok 'add refuses an absolute --as' '[ $rc = 2 ]'
+echo x > "$HOME/.badrc"
+before=$(tree)
+run add "$HOME/.badrc" --as .git/hooks/x; ok 'add refuses --as inside .git' '[ $rc = 2 ] && [[ $out == *".git"* ]] && [ ! -e "$R/.git/hooks/x" ] && [ "$before" = "$(tree)" ]'
+run add "$HOME/.badrc" --as .GIT/hooks/x; ok 'add refuses --as inside .GIT (any case)' '[ $rc = 2 ] && [[ $out == *".git"* ]] && [ ! -e "$R/.GIT/hooks/x" ] && [ "$before" = "$(tree)" ]'
+run add "$HOME/.badrc" --as zshenv/.zshenv/x; ok 'add refuses --as through an existing file' '[ $rc = 2 ] && [[ $out == *"is a file, not a folder"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.badrc"
+if [ "$(id -u)" != 0 ]; then
+    echo new > "$HOME/.failrc"
+    old_config=$(cksum "$R/bloodline.toml"); old_record=$(cksum "$S/links")
+    chmod 555 "$R"
+    run add "$HOME/.failrc"
+    chmod 755 "$R"
+    ok 'a failed config write puts the file back' '[ $rc = 2 ] && [ ! -L "$HOME/.failrc" ] && [ "$(cat "$HOME/.failrc")" = new ] && [ ! -e "$R/home/.failrc" ] && [ "$old_config" = "$(cksum "$R/bloodline.toml")" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
+    chmod 555 "$S"
+    run add "$HOME/.failrc" --as newdir/failrc
+    chmod 755 "$S"
+    ok 'a failed record write puts the file and config back and removes empty folders' '[ $rc = 2 ] && [ ! -L "$HOME/.failrc" ] && [ "$(cat "$HOME/.failrc")" = new ] && [ ! -e "$R/newdir" ] && [ "$old_config" = "$(cksum "$R/bloodline.toml")" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
+    mkdir "$HOME/ro"; echo ro > "$HOME/ro/file"
+    chmod 555 "$HOME/ro"
+    run add "$HOME/ro/file"
+    chmod 755 "$HOME/ro"
+    ok 'a failed move from a read-only folder removes empty folders it created' '[ $rc = 2 ] && [ ! -L "$HOME/ro/file" ] && [ "$(cat "$HOME/ro/file")" = ro ] && [ ! -e "$R/home/ro" ]'
+    rm -r "$HOME/ro"
+    rm "$HOME/.failrc"
+fi
 
 # Fail after making the first missing link, using a fresh record.
 export XDG_STATE_HOME="$HOME/new state"
@@ -251,6 +320,14 @@ echo local > "$HOME/.config/external"
 before=$(tree)
 run fix "$HOME/.config/external" --keep live
 ok 'keep live refuses a repository source pointing outside' '[ $rc = 2 ] && [[ $out == *"inside the repository"* ]] && [ "$before" = "$(tree)" ]'
+
+echo x > "$HOME/.throughrc"
+run add "$HOME/.throughrc" --as config/external/under
+ok 'add refuses a place that leaves the repository through a link' '[ $rc = 2 ] && [ ! -L "$HOME/.throughrc" ]'
+ln -s config "$R/alias"
+run add "$HOME/.throughrc" --as alias/through
+ok 'add refuses a place through a link inside the repository' '[ $rc = 2 ] && [ ! -e "$R/config/through" ]'
+rm "$R/alias" "$HOME/.throughrc"
 
 rm "$F"; printf 'first\nghp_madeupEXAMPLE00000000000\n' > "$F"
 before=$(tree)

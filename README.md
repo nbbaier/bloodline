@@ -25,6 +25,7 @@ bloodline apply --dry-run    # or -n
 bloodline apply
 bloodline undo --dry-run     # or -n
 bloodline undo
+bloodline add ~/.foorc
 ```
 
 `status` lists links that need attention, then uncommitted changes and unpushed commits. It changes
@@ -173,6 +174,31 @@ can't be undone.
 `apply` and `fix` clear change logs and backups older than 30 days, including backups from before
 logging existed. The latest run is always kept whatever its age. Cleanup stays inside bloodline's
 state folder and does not follow links out of it.
+
+### Add
+
+`bloodline add FILE` moves a real file into the repository and links it back. It accepts absolute
+paths, relative paths and paths starting with `~/`.
+
+- Under a folder that is already linked file by file, the file goes in the matching place in the
+  repository, keeping its permissions, and `bloodline.toml` is left alone. The most specific folder
+  wins.
+- Otherwise the file goes under `home/` with its path in the home folder, and a new `[[link]]` is
+  appended to `bloodline.toml`, leaving existing text and comments alone. A file outside the home
+  folder needs `--as`.
+- `--as PATH` picks the place inside the repository instead, with a new `[[link]]`.
+
+Before changing anything, `add` checks that the resulting config links the file back to its old
+path. It refuses a missing file, a link or folder, a file already managed or inside the repository,
+a place that would overwrite a repository file, go through a link in the repository or be ignored
+by Git, and anything in `~/Library/Preferences`. Like `fix`, it checks for common signs of passwords
+and keys before moving the file; pass `--allow-secrets` to add it anyway. The warning omits the
+value.
+
+The file is moved, linked back and added to the record. If a step fails, `add` puts the file back
+without overwriting anything new and undoes what it wrote. It exits 0 on success and 2 on a refusal
+or error. It does not commit the added file. `undo` does not reverse an `add`, and after one it stops
+rather than reversing an older run.
 
 ## bloodline.toml
 

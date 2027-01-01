@@ -1,0 +1,207 @@
+namespace bloodline
+
+test "add places a file under the most specific linked folder, else under home/" {
+    let entries = parse_config(CONFIG, "/h")?.links
+    assert place_for("/h/.config/a", .None, entries, "/h")? == Placement { file: "config/a", needs_entry: false }
+    // A whole-folder entry doesn't claim files; the file-by-file folder above it does.
+    assert place_for("/h/.config/kar/k.json", .None, entries, "/h")? == Placement { file: "config/kar/k.json", needs_entry: false }
+    let nested: Vec<Entry> = [Entry { from: "config", to: "/h/.config" }, Entry { from: "config/n", to: "/h/.config/n" }]
+    assert place_for("/h/.config/n/x", .None, nested, "/h")? == Placement { file: "config/n/x", needs_entry: false }
+    assert place_for("/h/.foorc", .None, entries, "/h")? == Placement { file: "home/.foorc", needs_entry: true }
+    let outside = try { let _ = place_for("/elsewhere/f", .None, entries, "/h")?; "" } catch { Stop { msg } => msg }
+    assert outside.contains("outside your home folder")
+}
+
+test "--as picks a place inside the repository and nothing else" {
+    let entries = parse_config(CONFIG, "/h")?.links
+    assert place_for("/h/x", .Some("misc/f"), entries, "/h")? == Placement { file: "misc/f", needs_entry: true }
+    assert place_for("/h/x", .Some("a/../b"), entries, "/h")? == Placement { file: "b", needs_entry: true }
+    for bad in ["/abs", "../up", "..", ".", "~x", "", "a\nb", ".git", ".git/hooks/x", ".GIT/hooks/x", "sub/.Git/x"] {
+        let refused = try { let _ = place_for("/h/x", .Some(bad.clone()), entries, "/h")?; false } catch { Stop { .. } => true }
+        assert refused
+    }
+}
+
+test "a new entry goes at the end, leaving existing text and comments alone" {
+    let text = "# keep me\n[[link]]\nfrom = 'a'\nto = '~/a'\n"
+    assert with_entry(text, "home/.b", "~/.b") == "$text\n[[link]]\nfrom = \"home/.b\"\nto = \"~/.b\"\n"
+    assert with_entry("x", "f", "~/f") == "x\n\n[[link]]\nfrom = \"f\"\nto = \"~/f\"\n"
+    assert with_entry("", "f", "~/f") == "\n[[link]]\nfrom = \"f\"\nto = \"~/f\"\n"
+}
+
+test "a repository path through a link or file is refused" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        std.sys.Fs.make_dir_all("${at.repo}/config")?
+        std.sys.Fs.symlink("${at.repo}/config", "${at.repo}/alias")?
+        put("${at.repo}/zsh/.zshrc", "export A=1")?
+        let link_msg = try { check_dest_parents("${at.repo}/alias/f", "alias/f", at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert link_msg.contains("link")
+        let file_msg = try { check_dest_parents("${at.repo}/zsh/.zshrc/x", "zsh/.zshrc/x", at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert file_msg.contains("is a file, not a folder")
+        check_dest_parents("${at.repo}/config/f", "config/f", at)?
+    }
+}
+
+/// A small repository with one linked folder and a live file to add.
+priv fn add_setup() -> (Places, str, str, Version) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let at = places()
+    let config_path = "${at.repo}/bloodline.toml"
+    let config_text = "[[link]]\nfrom = 'config'\nto = '~/.config'\n"
+    put(config_path, config_text)?
+    put("/h/.config/f", "mine")?
+    (at, config_path, config_text, version("/h/.config/f")?)
+}
+
+test "add moves the file in, links it back, appends the entry and extends the record" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        let text = with_entry(config_text, "config/f", "~/.config/f")
+        take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?
+        assert std.sys.Fs.read_link("/h/.config/f")? == dest
+        assert std.sys.Fs.read_text(dest)? == "mine"
+        assert std.sys.Fs.read_text(config_path)? == text
+        assert read_record(at)? == ["/h/.config/f"]
+        // A second file under the same folder needs no entry.
+        put("/h/.config/g", "yours")?
+        let live_g = version("/h/.config/g")?
+        take_in("/h/.config/g", "${at.repo}/config/g", live_g, config_path, text, text, false, read_record(at)?, at)?
+        assert std.sys.Fs.read_text(config_path)? == text
+        assert read_record(at)? == ["/h/.config/f", "/h/.config/g"]
+    }
+}
+
+test "add checks the file, destination, config and record again just before moving" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        put("/h/.config/f", "edited")?
+        let stale = try { take_in("/h/.config/f", dest, live, config_path, config_text, config_text, false, [], at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale.contains("changed") && std.sys.Fs.read_text("/h/.config/f")? == "edited" && !std.sys.Fs.exists(dest)?
+        put("/h/.config/f", "mine")?
+        let fresh = version("/h/.config/f")?
+        put(dest, "in the way")?
+        let taken = try { take_in("/h/.config/f", dest, fresh, config_path, config_text, config_text, false, [], at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert taken.contains("already has") && std.sys.Fs.read_text("/h/.config/f")? == "mine"
+        std.sys.Fs.remove(dest)?
+        put(config_path, "# changed\n$config_text")?
+        let edited = try { take_in("/h/.config/f", dest, fresh, config_path, config_text, config_text, false, [], at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert edited.contains("changed") && std.sys.Fs.read_text("/h/.config/f")? == "mine"
+        put(config_path, config_text)?
+        put("${at.state}/links", "/h/other\n")?
+        let stale_record = try { take_in("/h/.config/f", dest, fresh, config_path, config_text, config_text, false, [], at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale_record.contains("changed") && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+    }
+}
+
+priv layer FailAddLink: std.sys.Fs needs { std.sys.Fs } {
+    fn symlink(_source: str, target: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: target.clone() }
+    }
+    ..
+}
+
+test "a failed link puts the file back and leaves the config and record alone" {
+    provide { std.sys.MemFs, FailAddLink, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        let text = with_entry(config_text, "config/f", "~/.config/f")
+        let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+        assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists("${at.repo}/config")?
+        assert std.sys.Fs.read_text(config_path)? == config_text && read_record(at)?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "a failed add removes only the empty repository folders it created" {
+    provide { std.sys.MemFs, FailAddLink, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        std.sys.Fs.make_dir_all("${at.repo}/home")?
+        let dest = "${at.repo}/home/nested/deep/f"
+        let text = with_entry(config_text, "home/nested/deep/f", "~/.config/f")
+        let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+        assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists("${at.repo}/home/nested")?
+        assert std.sys.Fs.exists("${at.repo}/home")?
+    }
+}
+
+priv layer SaveDuringAdd: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if r#from == "/h/.config/f" { std.sys.write_text(r#from, "last save")? }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+test "a save during the move is caught and the newer file is put back" {
+    provide { std.sys.MemFs, SaveDuringAdd, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let stopped = try { take_in("/h/.config/f", "${at.repo}/config/f", live, config_path, config_text, config_text, false, [], at)?; false } catch { Stop { .. } => true, _ => ? }
+        assert stopped && std.sys.Fs.read_text("/h/.config/f")? == "last save" && !std.sys.Fs.exists("${at.repo}/config/f")?
+        assert std.sys.Fs.read_text(config_path)? == config_text && read_record(at)?.is_empty()
+    }
+}
+
+priv layer NewDuringAdd: std.sys.Fs needs { std.sys.Fs } {
+    fn symlink(_source: str, target: str) fails { std.sys.IoError } {
+        std.sys.write_text(target, "new")?
+        fail std.sys.IoError { kind: .Denied, path: target.clone() }
+    }
+    ..
+}
+
+test "a new file at the old path is never overwritten by putting the file back" {
+    provide { std.sys.MemFs, NewDuringAdd, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, config_text, false, [], at)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert failed && std.sys.Fs.read_text("/h/.config/f")? == "new" && std.sys.Fs.read_text(dest)? == "mine"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(dest)
+    }
+}
+
+priv layer FailConfigWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if path == "/h/.dotfiles/bloodline.toml" { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "a failed config write removes the link and puts the file back" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        let text = with_entry(config_text, "config/f", "~/.config/f")
+        provide { FailConfigWrite } {
+            let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        }
+        assert std.sys.Fs.read_text(config_path)? == config_text && read_record(at)?.is_empty()
+    }
+}
+
+priv layer FailRecordWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if path == "/h/.local/state/bloodline/links" { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "a failed record write restores the config, the link and the file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        let dest = "${at.repo}/config/f"
+        let text = with_entry(config_text, "config/f", "~/.config/f")
+        provide { FailRecordWrite } {
+            let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        }
+        assert std.sys.Fs.read_text(config_path)? == config_text && read_record(at)?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

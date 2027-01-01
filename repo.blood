@@ -31,6 +31,13 @@ pub fn repo_files(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } f
     files
 }
 
+pub fn is_ignored(repo: str, file: str) -> bool needs { std.sys.Process } fails { Stop } {
+    let out = std.sys.Process.run_status(git(repo, ["check-ignore", "-q", "--no-index", "--", file.clone()])) catch {
+        std.sys.IoError { kind, .. } => fail Stop { msg: "could not run git: $kind" }
+    }
+    out.status is .Code(c) && c == 0
+}
+
 @derive(Copy)
 pub struct Unsaved {
     pub changed: u64
