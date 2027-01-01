@@ -152,6 +152,12 @@ rm "$HOME/.linkrc"
 run add "$HOME/.config"; ok 'add refuses a folder' '[ $rc = 2 ]'
 run add "$HOME/.foorc" --as ../outside; ok 'add refuses --as outside the repository' '[ $rc = 2 ] && [ -L "$HOME/.foorc" ]'
 run add "$HOME/.foorc" --as /absolute; ok 'add refuses an absolute --as' '[ $rc = 2 ]'
+echo x > "$HOME/.badrc"
+before=$(tree)
+run add "$HOME/.badrc" --as .git/hooks/x; ok 'add refuses --as inside .git' '[ $rc = 2 ] && [[ $out == *".git"* ]] && [ ! -e "$R/.git/hooks/x" ] && [ "$before" = "$(tree)" ]'
+run add "$HOME/.badrc" --as .GIT/hooks/x; ok 'add refuses --as inside .GIT (any case)' '[ $rc = 2 ] && [[ $out == *".git"* ]] && [ ! -e "$R/.GIT/hooks/x" ] && [ "$before" = "$(tree)" ]'
+run add "$HOME/.badrc" --as zshenv/.zshenv/x; ok 'add refuses --as through an existing file' '[ $rc = 2 ] && [[ $out == *"is a file, not a folder"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.badrc"
 if [ "$(id -u)" != 0 ]; then
     echo new > "$HOME/.failrc"
     old_config=$(cksum "$R/bloodline.toml"); old_record=$(cksum "$S/links")
@@ -160,9 +166,15 @@ if [ "$(id -u)" != 0 ]; then
     chmod 755 "$R"
     ok 'a failed config write puts the file back' '[ $rc = 2 ] && [ ! -L "$HOME/.failrc" ] && [ "$(cat "$HOME/.failrc")" = new ] && [ ! -e "$R/home/.failrc" ] && [ "$old_config" = "$(cksum "$R/bloodline.toml")" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
     chmod 555 "$S"
-    run add "$HOME/.failrc"
+    run add "$HOME/.failrc" --as newdir/failrc
     chmod 755 "$S"
-    ok 'a failed record write puts the file and config back' '[ $rc = 2 ] && [ ! -L "$HOME/.failrc" ] && [ "$(cat "$HOME/.failrc")" = new ] && [ ! -e "$R/home/.failrc" ] && [ "$old_config" = "$(cksum "$R/bloodline.toml")" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
+    ok 'a failed record write puts the file and config back and removes empty folders' '[ $rc = 2 ] && [ ! -L "$HOME/.failrc" ] && [ "$(cat "$HOME/.failrc")" = new ] && [ ! -e "$R/newdir" ] && [ "$old_config" = "$(cksum "$R/bloodline.toml")" ] && [ "$old_record" = "$(cksum "$S/links")" ]'
+    mkdir "$HOME/ro"; echo ro > "$HOME/ro/file"
+    chmod 555 "$HOME/ro"
+    run add "$HOME/ro/file"
+    chmod 755 "$HOME/ro"
+    ok 'a failed move from a read-only folder removes empty folders it created' '[ $rc = 2 ] && [ ! -L "$HOME/ro/file" ] && [ "$(cat "$HOME/ro/file")" = ro ] && [ ! -e "$R/home/ro" ]'
+    rm -r "$HOME/ro"
     rm "$HOME/.failrc"
 fi
 

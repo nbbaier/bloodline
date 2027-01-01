@@ -16,7 +16,7 @@ test "--as picks a place inside the repository and nothing else" {
     let entries = parse_config(CONFIG, "/h")?
     assert place_for("/h/x", .Some("misc/f"), entries, "/h")? == Placement { file: "misc/f", needs_entry: true }
     assert place_for("/h/x", .Some("a/../b"), entries, "/h")? == Placement { file: "b", needs_entry: true }
-    for bad in ["/abs", "../up", "..", ".", "~x", "", "a\nb"] {
+    for bad in ["/abs", "../up", "..", ".", "~x", "", "a\nb", ".git", ".git/hooks/x", ".GIT/hooks/x", "sub/.Git/x"] {
         let refused = try { let _ = place_for("/h/x", .Some(bad.clone()), entries, "/h")?; false } catch { Stop { .. } => true }
         assert refused
     }
@@ -29,13 +29,17 @@ test "a new entry goes at the end, leaving existing text and comments alone" {
     assert with_entry("", "f", "~/f") == "\n[[link]]\nfrom = \"f\"\nto = \"~/f\"\n"
 }
 
-test "a repository path through a link is refused" {
+test "a repository path through a link or file is refused" {
     provide { std.sys.MemFs } {
         let at = places()
         std.sys.Fs.make_dir_all("${at.repo}/config")?
         std.sys.Fs.symlink("${at.repo}/config", "${at.repo}/alias")?
-        assert through_link("${at.repo}/alias/f", at)?
-        assert !through_link("${at.repo}/config/f", at)?
+        put("${at.repo}/zsh/.zshrc", "export A=1")?
+        let link_msg = try { check_dest_parents("${at.repo}/alias/f", "alias/f", at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert link_msg.contains("link")
+        let file_msg = try { check_dest_parents("${at.repo}/zsh/.zshrc/x", "zsh/.zshrc/x", at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert file_msg.contains("is a file, not a folder")
+        check_dest_parents("${at.repo}/config/f", "config/f", at)?
     }
 }
 
@@ -105,8 +109,22 @@ test "a failed link puts the file back and leaves the config and record alone" {
         let text = with_entry(config_text, "config/f", "~/.config/f")
         let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
         assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists("${at.repo}/config")?
         assert std.sys.Fs.read_text(config_path)? == config_text && read_record(at)?.is_empty()
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "a failed add removes only the empty repository folders it created" {
+    provide { std.sys.MemFs, FailAddLink, std.sys.Stdio.Capture } {
+        let (at, config_path, config_text, live) = add_setup()?
+        std.sys.Fs.make_dir_all("${at.repo}/home")?
+        let dest = "${at.repo}/home/nested/deep/f"
+        let text = with_entry(config_text, "home/nested/deep/f", "~/.config/f")
+        let failed = try { take_in("/h/.config/f", dest, live, config_path, config_text, text, true, [], at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+        assert failed && std.sys.Fs.read_text("/h/.config/f")? == "mine" && !std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists("${at.repo}/home/nested")?
+        assert std.sys.Fs.exists("${at.repo}/home")?
     }
 }
 

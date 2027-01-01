@@ -8,6 +8,14 @@ pub struct Placement {
     pub needs_entry: bool
 }
 
+/// Whether any path component is `.git` (any case), which Git never lists or tracks as a file.
+priv fn touches_git(file: str) -> bool {
+    for part in std.text.split(file, "/") {
+        if std.text.lower(part) == ".git" { return true }
+    }
+    false
+}
+
 /// A file under a folder that is already linked file by file goes in the matching place. Anything
 /// else goes under `home/`, unless `chosen` names a place.
 pub fn place_for(path: str, chosen: Option<str>, entries: Vec<Entry>, home: str) -> Placement fails { Stop } {
@@ -16,6 +24,7 @@ pub fn place_for(path: str, chosen: Option<str>, entries: Vec<Entry>, home: str)
         if file.is_empty() || file == "." || file == ".." || file.starts_with("/") || file.starts_with("../") || file.starts_with("~") || file.contains("\n") || file.contains("\u{0}") {
             fail Stop { msg: "--as takes a path inside the repository, not '$c'" }
         }
+        if touches_git(file) { fail Stop { msg: "can't put a file inside .git: '$file'" } }
         return Placement { file, needs_entry: true }
     }
     let best: Option<Entry> = .None
@@ -24,9 +33,15 @@ pub fn place_for(path: str, chosen: Option<str>, entries: Vec<Entry>, home: str)
         if best is .Some(b) && b.to.len() >= e.to.len() { continue }
         best = .Some(e.clone())
     }
-    if best is .Some(e) { return Placement { file: "${e.from}${path[e.to.len()..path.len()]}", needs_entry: false } }
+    if best is .Some(e) {
+        let file = "${e.from}${path[e.to.len()..path.len()]}"
+        if touches_git(file) { fail Stop { msg: "can't put a file inside .git: '$file'" } }
+        return Placement { file, needs_entry: false }
+    }
     if !is_under(path, home) { fail Stop { msg: "${tilde(path, home)} is outside your home folder. Pass --as to say where it goes" } }
-    Placement { file: "home/${path[home.len() + 1..path.len()]}", needs_entry: true }
+    let file = "home/${path[home.len() + 1..path.len()]}"
+    if touches_git(file) { fail Stop { msg: "can't put a file inside .git: '$file'" } }
+    Placement { file, needs_entry: true }
 }
 
 /// `text` with one more `[[link]]` at the end, leaving what is there alone.
@@ -35,14 +50,41 @@ pub fn with_entry(text: str, from: str, to: str) -> str {
     "$text$gap\n[[link]]\nfrom = ${toml.format_toml_string(from)}\nto = ${toml.format_toml_string(to)}\n"
 }
 
-/// Whether a repository path goes through a link, which could redirect the move elsewhere.
-priv fn through_link(dest: str, at: Places) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Checks that every existing ancestor of `dest` inside the repository is a real folder,
+/// not a link (which could redirect the move) or a file.
+priv fn check_dest_parents(dest: str, file: str, at: Places) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
     let dir = std.path.parent(dest) ?? "/"
     while is_under(dir, at.repo) {
-        if kind_at(dir)? is .Some(k) && k is .Symlink { return true }
+        match kind_at(dir)? {
+            .None | .Some(.Dir) => {},
+            .Some(.Symlink) => fail Stop { msg: "$file goes through a link in the repository" },
+            .Some(_) => fail Stop { msg: "${std.path.relative(at.repo, dir)} is a file, not a folder" },
+        }
         dir = std.path.parent(dir) ?? "/"
     }
-    false
+}
+
+/// Ancestors of `dir` inside `top` that don't exist yet, deepest first.
+priv fn missing_dirs(dir: str, top: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = []
+    let d = dir.clone()
+    while is_under(d, top) {
+        if kind_at(d)?.is_some() { break }
+        dirs.push(d.clone())
+        d = std.path.parent(d) ?? "/"
+    }
+    dirs
+}
+
+/// Removes directories this run created if they are still empty.
+priv fn remove_created_dirs(dirs: Vec<str>) needs { std.sys.Fs } {
+    for d in dirs {
+        let entries = std.sys.Fs.list(d) catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound { continue } else { break }
+        }
+        if !entries.is_empty() { break }
+        if (try std.sys.Fs.remove(d)).is_err() { break }
+    }
 }
 
 /// Put the moved file back, unless something new is at its old path.
@@ -67,7 +109,11 @@ priv fn take_in(path: str, dest: str, live: Version, config_path: str, config_te
     if kind_at(dest)?.is_some() { fail Stop { msg: "the repository already has a file at $dest" } }
     if std.sys.Fs.read_text(config_path)? != config_text { fail changed(config_path) }
     check_record(record, at)?
-    std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "/")?
+    let parent = std.path.parent(dest) ?? "/"
+    check_dest_parents(dest, std.path.relative(at.repo, dest), at)?
+    let created = missing_dirs(parent, at.repo)?
+    errdefer remove_created_dirs(created)
+    std.sys.Fs.make_dir_all(parent)?
     std.sys.Fs.rename(path, dest) catch {
         std.sys.IoError { kind, path: p } => {
             if kind is .Other { code } && code == std.os.EXDEV {
@@ -115,7 +161,7 @@ priv fn add(wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: AddArgs) ->
     let place = place_for(path, args.place, entries, at.home)?
     let dest = std.path.join(at.repo, place.file)
     if kind_at(dest)?.is_some() { fail Stop { msg: "the repository already has ${place.file}" } }
-    if through_link(dest, at)? { fail Stop { msg: "${place.file} goes through a link in the repository" } }
+    check_dest_parents(dest, place.file, at)?
     if is_ignored(at.repo, place.file)? { fail Stop { msg: "the repository's .gitignore covers ${place.file}, so it would never be saved" } }
     check_secrets(path, live.bytes, args.allow_secrets, at.home)?
     let text = if place.needs_entry { with_entry(config_text, place.file, name) } else { config_text.clone() }
