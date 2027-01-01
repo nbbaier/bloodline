@@ -211,3 +211,16 @@ test "an add entry stops at forget without undoing an older run" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodline forget")
     }
 }
+
+test "a forget entry stops at add without undoing an older run" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = undo_at()
+        undo_put("/h/.dotfiles/f", "one")?
+        let w = Wanted { source: "/h/.dotfiles/f", target: "/h/f" }
+        carry_out(make_plan([w], [], at)?, [], at, "s")?
+        let _ = Journal.begin("forget", at, "t")?
+        assert undo(at, false)? == 2
+        assert std.sys.Fs.read_link("/h/f")? == "/h/.dotfiles/f"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodline add")
+    }
+}

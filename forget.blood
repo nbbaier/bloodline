@@ -1,0 +1,330 @@
+/// Putting a managed file or whole folder back as a real path and stopping management.
+namespace bloodline
+
+/// The start of a blank line immediately before `pos`, if there is one.
+priv fn prev_blank_start(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos == 0 || bytes[pos - 1] != '\n' { return .None }
+    let i = pos - 1
+    if i > 0 && bytes[i - 1] == '\r' { i -= 1 }
+    while i > 0 && (bytes[i - 1] == ' ' || bytes[i - 1] == '\t') { i -= 1 }
+    if i == 0 || bytes[i - 1] == '\n' { .Some(i) } else { .None }
+}
+
+/// The end of a blank line immediately at `pos`, if there is one.
+priv fn next_blank_end(bytes: [u8], pos: u64) -> Option<u64> {
+    let i = pos
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    if i < bytes.len() && bytes[i] == '\n' { return .Some(i + 1) }
+    if i + 1 < bytes.len() && bytes[i] == '\r' && bytes[i + 1] == '\n' { return .Some(i + 2) }
+    .None
+}
+
+/// Removes only the `index`-th `[[link]]` entry's own lines from `text` (including any comment on
+/// the same line as one of them), leaving every other byte unchanged, including comments above it.
+pub fn without_entry(text: str, index: u64) -> str fails { Stop } {
+    let bytes = std.bytes.of_str(text)
+    let doc = toml.parse_cst_bytes_with(bytes, .V1_1) catch {
+        toml.Error { line, msg, .. } => fail Stop { msg: "bloodline.toml line $line: $msg" }
+    }
+    let found: Option<u64> = .None
+    for si in 1..doc.sections.len() {
+        let sec = doc.sections[si]
+        if sec.addr.is_empty() || sec.addr[0].key != "link" || sec.addr[0].aot_index != .Some(index) { continue }
+        if sec.addr.len() > 1 {
+            fail Stop { msg: "bloodline.toml has a nested table under that [[link]] entry, so edit bloodline.toml by hand" }
+        }
+        if sec.kind is .ArrayTable { found = .Some(si) }
+    }
+    let .Some(si) = found else {
+        fail Stop { msg: "bloodline.toml doesn't write that link as its own [[link]] entry, so edit bloodline.toml by hand" }
+    }
+    let sec = doc.sections[si]
+    let spans: Vec<toml.Span> = [sec.header_line_span]
+    for item in sec.items {
+        if item is .Entry(e) { spans.push(e.line_span) }
+    }
+    let contiguous = true
+    for i in 1..spans.len() {
+        if spans[i].start != spans[i - 1].end { contiguous = false }
+    }
+    if contiguous {
+        let first_start = spans[0].start
+        let last_idx = spans.len() - 1
+        let last_end = spans[last_idx].end
+        let at_eof = last_end == bytes.len()
+        let next_blank = next_blank_end(bytes, last_end)
+        if prev_blank_start(bytes, first_start) is .Some(bstart) && (at_eof || next_blank.is_some()) {
+            spans[0] = toml.Span { start: bstart, end: spans[0].end }
+        } else if first_start == 0 {
+            if next_blank is .Some(bend) {
+                spans[last_idx] = toml.Span { start: spans[last_idx].start, end: bend }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let cursor: u64 = 0
+    for sp in spans {
+        if sp.start > cursor { out.push_bytes(bytes[cursor..sp.start]) }
+        if sp.end > cursor { cursor = sp.end }
+    }
+    if cursor < bytes.len() { out.push_bytes(bytes[cursor..bytes.len()]) }
+    out.into_str_lossy()
+}
+
+/// What `forget` needs to remove from `bloodline.toml`, if anything.
+@derive(Eq, Show)
+pub enum ConfigEdit {
+    Keep
+    Own { index: u64 }
+    EmptyFolder { index: u64, from: str }
+}
+
+/// Decides whether `bloodline.toml` should stay as it is, drop `w`'s own `[[link]]`, or drop
+/// the covering folder's `[[link]]` because `w` was its last file.
+pub fn entry_to_remove(entries: Vec<Entry>, w: Wanted, repo_all: Vec<str>, repo: str) -> ConfigEdit {
+    let rel = std.path.relative(repo, w.source)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.whole == w.whole && e.from == rel && e.to == w.target { return .Own { index: i } }
+    }
+    let best: Option<u64> = .None
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.whole || !is_under(rel, e.from) { continue }
+        if best is .Some(b) && entries[b].from.len() >= e.from.len() { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .Keep }
+    let from = entries[i].from
+    for f in repo_all {
+        if f != rel && is_at_or_under(f, from) { return .Keep }
+    }
+    .EmptyFolder { index: i, from: from.clone() }
+}
+
+/// Refuse if another target in `wanted` also uses `w.source` (or anything inside it for a whole
+/// folder), so moving `w.source` out of the repository cannot leave another link dangling.
+pub fn check_shared_source(w: Wanted, wanted: Vec<Wanted>, at: Places) fails { Stop } {
+    let others: Vec<str> = []
+    for other in wanted {
+        if other.target == w.target { continue }
+        let overlaps = other.source == w.source ||
+            (w.whole && is_under(other.source, w.source)) ||
+            (other.whole && is_under(w.source, other.source))
+        if overlaps { others.push(tilde(other.target, at.home)) }
+    }
+    if !others.is_empty() {
+        let rel = std.path.relative(at.repo, w.source)
+        fail Stop { msg: "$rel is also linked at ${std.text.join(others, ", ")}, so it has to stay in the repository" }
+    }
+}
+
+/// Check that the edited config still parses, expands cleanly without the forgotten file(s), and
+/// no longer links anything at or overlapping `w.target`.
+pub fn check_after_forget(edited_text: str, w: Wanted, repo_all: Vec<str>, at: Places) fails { Stop } {
+    let rel = std.path.relative(at.repo, w.source)
+    let remaining: Vec<str> = []
+    for f in repo_all {
+        if w.whole {
+            if is_at_or_under(f, rel) { continue }
+        } else if f == rel {
+            continue
+        }
+        remaining.push(f.clone())
+    }
+    let after_entries = parse_config(edited_text, at.home)?.links
+    let after_wanted = expand(after_entries, remaining, at.repo)?
+    let name = tilde(w.target, at.home)
+    for aw in after_wanted {
+        if is_at_or_under(aw.target, w.target) || is_under(w.target, aw.target) {
+            fail Stop { msg: "bloodline.toml would still link something at $name" }
+        }
+    }
+}
+
+/// Every link inside `dir` that would stop working once `top` moves: a relative one pointing
+/// outside `top`, or an absolute one pointing into it. Walks the folder itself, since files Git
+/// ignores move with it too. Never follows a link.
+priv fn links_broken_by_move(dir: str, top: str, at: Places, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        match kind_at(path)? {
+            .Some(.Dir) => links_broken_by_move(path, top, at, mut found)?,
+            .Some(.Symlink) => {
+                let to = std.sys.Fs.read_link(path)?
+                let dest = if std.path.is_abs(to) { std.path.normalize(to) } else { std.path.normalize(std.path.join(dir, to)) }
+                let inside = is_at_or_under(dest, top) || is_at_or_under(dest, std.path.join(at.repo_real, std.path.relative(at.repo, top)))
+                if std.path.is_abs(to) == inside { found.push(std.path.relative(at.repo, path)) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Links that moving `w` out of the repository would break. A link elsewhere in the repository
+/// that points at the moved file, or into the moved folder, would be left pointing at nothing. A
+/// link inside the moved folder can stop pointing where it did.
+pub fn check_link_dependents(w: Wanted, files: Vec<str>, at: Places) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let gone = std.sys.Fs.resolve(w.source)?
+    let rel = std.path.relative(at.repo, w.source)
+    let pointing: Vec<str> = []
+    for file in files {
+        let path = std.path.join(at.repo, file)
+        if is_at_or_under(path, w.source) || !(kind_at(path)? is .Some(k) && k is .Symlink) { continue }
+        // A link that is already broken depends on nothing that is still here.
+        let dest = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => continue }
+        if dest == gone || (w.whole && is_under(dest, gone)) { pointing.push(file.clone()) }
+    }
+    if !pointing.is_empty() {
+        fail Stop { msg: "${std.text.join(pointing, ", ")} in the repository links to $rel, so it has to stay in the repository" }
+    }
+    let moving: Vec<str> = []
+    if w.whole { links_broken_by_move(w.source, w.source, at, mut moving)? }
+    if !moving.is_empty() {
+        fail Stop { msg: "${std.text.join(moving, ", ")} is a link that would stop working if $rel moved. Fix or remove it first" }
+    }
+}
+
+/// Put the symlink back, unless something new is at its path now.
+priv fn restore_link(link_raw: str, target: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (kind_at(target) ?? .Some(.Other)).is_some() { return }
+    if (try std.sys.Fs.symlink(link_raw, target)).is_err() {
+        std.sys.Stdio.eprintln("bloodline: couldn't restore the link at $target")
+    }
+}
+
+/// Removes empty folders left behind in the repository, stopping before `repo` itself.
+priv fn remove_empty_repo_dirs(dir: str, repo: str) needs { std.sys.Fs } {
+    let d = dir.clone()
+    while is_under(d, repo) {
+        let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => break }
+        if !entries.is_empty() { break }
+        if (try std.sys.Fs.remove(d)).is_err() { break }
+        d = std.path.parent(d) ?? "/"
+    }
+}
+
+/// Replace the link with the repository copy, then update the config, record and empty repository
+/// folders. Everything is checked again just before changing it, and a failed step puts everything
+/// back without overwriting anything new.
+priv fn take_out(
+    w: Wanted,
+    link_raw: str,
+    link_ver: Version,
+    saved: Version,
+    config_path: str,
+    config_text: str,
+    edited_text: str,
+    edits_config: bool,
+    record: Vec<str>,
+    at: Places,
+) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError, std.Malformed } {
+    if is_inside_repo(w.target, at) || !matches(w.target, link_ver)? { fail changed(w.target) }
+    check_dest_parents(w.source, std.path.relative(at.repo, w.source), at)?
+    if !matches(w.source, saved)? { fail changed(w.source) }
+    if std.sys.Fs.read_text(config_path)? != config_text { fail changed(config_path) }
+    check_record(record, at)?
+    std.sys.Fs.remove(w.target)?
+    errdefer restore_link(link_raw, w.target)
+    if kind_at(w.target)?.is_some() { fail changed(w.target) }
+    std.sys.Fs.rename(w.source, w.target) catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .Other { code } && code == std.os.EXDEV {
+                fail Stop { msg: "can't move ${tilde(w.target, at.home)} out of the repository: they are on different volumes" }
+            }
+            fail std.sys.IoError { kind, path: p }
+        }
+    }
+    errdefer give_back(w.target, w.source)
+    // A save between the last check and the move travels with the file. Catch it before committing.
+    if !matches(w.target, saved)? { fail changed(w.source) }
+    errdefer restore_config(config_path, edited_text, config_text)
+    if edits_config { std.sys.write_text(config_path, edited_text)? }
+    check_record(record, at)?
+    if record.contains(w.target) {
+        let links: Vec<str> = []
+        for p in record { if p != w.target { links.push(p.clone()) } }
+        std.sys.Fs.make_dir_all(at.state)?
+        write_record(links, at)?
+    }
+    remove_empty_repo_dirs(std.path.parent(w.source) ?? "/", at.repo)
+}
+
+priv fn forget(plan: Plan, wanted: Vec<Wanted>, record: Vec<str>, at: Places, args: ForgetArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Stop, std.sys.IoError, std.Malformed } {
+    let path = full_path(args.file, at.home)?
+    let name = tilde(path, at.home)
+    let config_path = std.path.join(at.repo, "bloodline.toml")
+    let config_text = std.sys.Fs.read_text(config_path)?
+    let entries = parse_config(config_text, at.home)?.links
+    for w in wanted {
+        if w.whole && is_under(path, w.target) {
+            let folder = tilde(w.target, at.home)
+            fail Stop {
+                msg: "$name is inside the whole-folder link at $folder. Forget $folder, or remove 'whole = true' from bloodline.toml and run 'bloodline apply' first",
+            }
+        }
+    }
+    let found: Option<Item> = .None
+    for item in plan.items { if item.wanted.target == path { found = .Some(item.clone()) } }
+    let .Some(item) = found else {
+        for e in entries {
+            if !e.whole && is_at_or_under(path, e.to) && wanted.any({ w => is_under(w.target, path) }) {
+                fail Stop { msg: "$name is a folder linked file by file. Forget the files in it one at a time" }
+            }
+        }
+        fail Stop { msg: "$name is not a managed file" }
+    }
+    let w = item.wanted
+    match item.state {
+        .Linked => {},
+        .Missing | .Moved | .Same | .OldFolder | .Emptied =>
+            fail Stop { msg: "$name is not currently linked to the repository. Run 'bloodline apply' first" },
+        .Replaced | .Foreign { .. } =>
+            fail Stop { msg: "$name is not currently linked to the repository. Run 'bloodline fix' first" },
+        .Folder => {
+            if w.whole {
+                fail Stop { msg: "$name is not currently linked to the repository. Run 'bloodline fix' first" }
+            }
+            fail Stop { msg: "$name is not currently linked to the repository. Run 'bloodline fix' or 'bloodline apply' first" }
+        },
+        .Blocked { why } =>
+            fail Stop { msg: "$name is not currently linked to the repository ($why). Run 'bloodline fix' or 'bloodline apply' first" },
+    }
+    if in_repo(path, at) || is_inside_repo(path, at) || !(kind_at(path)? is .Some(k) && k is .Symlink) {
+        fail Stop { msg: "$name is not a direct link to the repository. Run 'bloodline fix' or 'bloodline apply' first" }
+    }
+    let rel_source = std.path.relative(at.repo, w.source)
+    check_dest_parents(w.source, rel_source, at)?
+    match kind_at(w.source)? {
+        .Some(.Symlink) => fail Stop { msg: "$rel_source in the repository is itself a link" },
+        .Some(.Dir) => if !w.whole { fail Stop { msg: "$rel_source in the repository is a folder, not a file" } },
+        .Some(.File) => if w.whole { fail Stop { msg: "$rel_source in the repository is a file, not a folder" } },
+        .Some(.Other) => fail Stop { msg: "$rel_source in the repository is not an ordinary file" },
+        .None => fail Stop { msg: "there is no file at $rel_source in the repository" },
+    }
+    let link_ver = version(path)?
+    let link_raw = std.sys.Fs.read_link(path)?
+    let saved = version(w.source)?
+    check_shared_source(w, wanted, at)?
+    let repo_all = repo_files(at.repo)?
+    check_link_dependents(w, repo_all, at)?
+    let config_edit = entry_to_remove(entries, w, repo_all, at.repo)
+    let edits_config = !(config_edit is .Keep)
+    let edited_text = match config_edit {
+        .Keep => config_text.clone(),
+        .Own { index } | .EmptyFolder { index, .. } => without_entry(config_text, index)?,
+    }
+    check_after_forget(edited_text, w, repo_all, at)?
+    // An empty log marks this forget as the latest change, so `undo` stops here instead of
+    // reversing an older run. A failed forget discards it.
+    std.sys.Fs.make_dir_all(at.state)?
+    let j = Journal.begin("forget", at, stamp())?
+    errdefer j.finish_quiet(at)
+    take_out(w, link_raw, link_ver, saved, config_path, config_text, edited_text, edits_config, record, at)?
+    match config_edit {
+        .Keep => say("Moved $rel_source back to $name. bloodline.toml was not changed."),
+        .Own { .. } => say("Moved $rel_source back to $name and removed its entry from bloodline.toml."),
+        .EmptyFolder { from, .. } => say("Moved $rel_source back to $name and removed the now-empty entry for $from from bloodline.toml."),
+    }
+    0
+}

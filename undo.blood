@@ -664,6 +664,10 @@ pub fn undo(at: Places, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         std.sys.Stdio.eprintln("bloodline: the latest change was made by add. Use 'bloodline forget' instead; nothing was changed")
         return 2
     }
+    if log.command == "forget" {
+        std.sys.Stdio.eprintln("bloodline: the latest change was made by forget. Use 'bloodline add' instead; nothing was changed")
+        return 2
+    }
     if log.command != "apply" && log.command != "fix" { fail Stop { msg: "the latest change log can't be undone" } }
     let changed = changed_paths(log, at)?
     if !changed.is_empty() {

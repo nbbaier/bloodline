@@ -29,6 +29,7 @@ bloodline add ~/.foorc
 bloodline save
 bloodline save --push        # or -p
 bloodline save ~/.zshenv config -m "Update shell and app settings"
+bloodline forget ~/.foorc
 ```
 
 `status` lists links that need attention, then uncommitted changes and unpushed commits. It changes
@@ -205,9 +206,9 @@ survive process termination but are not synced after every step. A power loss ca
 entries, leaving an interrupted run impossible to undo completely.
 
 A successful undo exits 0, as does finding nothing to undo. An error exits 2. Only `apply` and `fix`
-can be undone: when the latest change was made by `add`, `undo` points to `bloodline forget` and
-exits 2 without touching an older run. Git covers `save`. Runs from before change logs existed
-can't be undone.
+can be undone: when the latest change was made by `add`, `undo` points to `bloodline forget`, and
+when it was made by `forget`, `undo` points to `bloodline add`, exiting 2 without touching an older
+run. Git covers `save`. Runs from before change logs existed can't be undone.
 
 `apply` and `fix` clear change logs and backups older than 30 days, including backups from before
 logging existed. The latest run is always kept whatever its age. Cleanup stays inside bloodline's
@@ -237,6 +238,31 @@ The file is moved, linked back and added to the record. If a step fails, `add` p
 without overwriting anything new and undoes what it wrote. It exits 0 on success and 2 on a refusal
 or error. It does not commit the added file. `undo` does not reverse an `add`, and after one it stops
 rather than reversing an older run.
+
+### Forget
+
+`bloodline forget PATH` is the reverse of `add`: it moves a managed file back out of the repository
+as a real file, replacing the link and keeping its permissions. It accepts absolute paths, relative
+paths and paths starting with `~/`.
+
+- If the file has its own `[[link]]`, only that entry's own lines (including comments on the same
+  line) are deleted from `bloodline.toml`; comment lines above it and all other text stay untouched.
+- If the file is covered by a folder linked file by file, `bloodline.toml` is not changed unless it
+  was the last file under that folder entry, in which case only that entry's own lines are deleted.
+  Only one file at a time can be forgotten; a folder path there is refused.
+- For a folder linked with `whole = true`, passing the folder path restores the real folder with
+  all its contents and deletes its entry. A file inside that folder is refused; forget the folder,
+  or remove `whole = true` and run `bloodline apply` first.
+
+Before changing anything, `forget` checks that the path is managed, its link is currently in place,
+the repository copy is not itself a link, and the resulting `bloodline.toml` is still valid and no
+longer links anything to that path. It removes the path from the link record and deletes repository
+folders left empty by the move, leaving the deletion uncommitted. There is no confirmation prompt.
+
+Everything is checked again just before changing it, and a step that fails partway puts everything
+back without overwriting anything new. `forget` exits 0 on success and 2 on a refusal or error.
+`undo` does not reverse a `forget`; after one, `undo` points to `bloodline add` and stops rather
+than reversing an older run.
 
 ## bloodline.toml
 
