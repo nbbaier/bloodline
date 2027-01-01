@@ -33,6 +33,33 @@ PY
     ) || rc=$?
 }
 
+interrupt_prompt() {
+    rc=0
+    out=$(python3 - "$bin" "$1" 2>&1 <<'PY'
+import os, pty, select, signal, subprocess, sys
+master, slave = pty.openpty()
+with subprocess.Popen([sys.argv[1], "save", "packages", "missing"], stdin=slave,
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+    try:
+        output = b""
+        while b"[y/N]" not in output:
+            if not select.select([proc.stdout], [], [], 10)[0]:
+                raise TimeoutError("no prompt")
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError(output)
+            output += chunk
+        proc.send_signal(getattr(signal, sys.argv[2]))
+        output += proc.communicate(timeout=5)[0]
+        sys.stdout.buffer.write(output)
+        sys.exit(proc.returncode)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+PY
+    ) || rc=$?
+}
+
 g init -q -b main
 g config user.name test
 g config user.email test@example.com
@@ -101,6 +128,14 @@ intact() {
     [ "$(head_id)" = "$before" ] && [ "$(cksum "$R/.git/index")" = "$index" ] &&
     [ "$(cat "$R/packages/tools")" = unstaged ] && [ ! -e "$R/missing" ] && [ ! -e "$R/.git/index.lock" ]
 }
+run --yes packages nope
+ok 'an unknown path aborts the entire save' '[ "$rc" = 2 ] && [[ $out == *"nope"* ]] && intact'
+run --yes "$R/nope"
+ok 'reject a missing absolute path' '[ "$rc" = 2 ] && [[ $out == *"nope"* ]] && intact'
+echo busy >"$R/.git/index.lock"
+run --yes
+ok 'explain an existing Git lock without removing it' '[ "$rc" = 2 ] && [[ $out == *"index.lock"*"Git command"*"interrupted"*"remove"* ]] && [ "$(cat "$R/.git/index.lock")" = busy ]'
+rm "$R/.git/index.lock"
 run
 ok 'non-terminal stops and restores' '[ "$rc" = 2 ] && [[ $out == *"--yes"* && $out == *"put back"* ]] && intact'
 echo ghp_madeUpToken1234567890 >"$R/secret"
@@ -109,10 +144,14 @@ ok 'secret refusal puts lists back with staged edits intact' '[ "$rc" = 2 ] && [
 rm "$R/secret"
 decline -p
 ok 'decline restores the working copy and index byte for byte' '[ "$rc" = 1 ] && [[ $out == *"Commit these changes and push"* && $out == *"put back"* ]] && intact'
-printf '#!/bin/sh\nexit 1\n' >"$R/.git/hooks/pre-commit"
+for sig in SIGHUP SIGTERM SIGINT; do
+    interrupt_prompt "$sig"
+    ok "$sig at the question restores lists and both indexes" '[ "$rc" = 2 ] && [[ $out == *"put back"* ]] && intact && [ ! -e "$R/.git/index.lock.bloodline" ]'
+done
+printf '#!/bin/sh\necho private-hook-output >&2\nexit 1\n' >"$R/.git/hooks/pre-commit"
 chmod +x "$R/.git/hooks/pre-commit"
 run --yes
-ok 'rejected hook restores lists and index' '[ "$rc" = 2 ] && [[ $out == *"put back"* ]] && intact'
+ok 'rejected hook restores lists and index' '[ "$rc" = 2 ] && [[ $out == *"put back"* && $out == *"commit hook"*"git commit"* && $out != *"private-hook-output"* ]] && intact'
 rm "$R/.git/hooks/pre-commit"
 for marker in MERGE_HEAD rebase-merge rebase-apply; do
     if [ "$marker" = MERGE_HEAD ]; then head_id >"$R/.git/$marker"; else mkdir "$R/.git/$marker"; fi
@@ -132,6 +171,16 @@ g remote set-url origin "$remote"
 echo linked >"$HOME/linked"
 run --yes "$HOME/linked"
 ok 'linked home path' '[ "$rc" = 0 ] && [ "$(g show HEAD:config/f)" = linked ] && [ "$(g show :other)" = staged ] && [ ! -e "$R/missing" ]'
+cat >"$R/.git/hooks/pre-commit" <<'HOOK'
+#!/bin/sh
+echo formatted >config/f
+git add config/f
+HOOK
+chmod +x "$R/.git/hooks/pre-commit"
+echo unformatted >"$R/config/f"
+run --yes config
+ok 'partial save keeps hook formatting and unrelated staging' '[ "$rc" = 0 ] && [ "$(g show HEAD:config/f)" = formatted ] && [ "$(g show :config/f)" = formatted ] && [ "$(g show :other)" = staged ] && [ "$(cat "$R/other")" = unstaged ]'
+rm "$R/.git/hooks/pre-commit"
 echo sub >"$R/config/f"
 echo root >"$R/f"
 cd "$R/config"
@@ -173,7 +222,7 @@ chmod +x "$remote/hooks/pre-receive"
 before=$(head_id)
 echo later >"$R/other"
 run -p --yes
-ok 'rejected push keeps the new commit' '[ "$rc" = 2 ] && [[ $out == *"kept locally"*"pushed"* ]] && [ "$(head_id)" != "$before" ] && [ "$(pushed)" = "$before" ] && [ "$(g show HEAD:other)" = later ]'
+ok 'rejected push keeps the new commit' '[ "$rc" = 2 ] && [[ $out == *"kept locally"*"pushed"*"git push"* ]] && [ "$(head_id)" != "$before" ] && [ "$(pushed)" = "$before" ] && [ "$(g show HEAD:other)" = later ]'
 rm "$remote/hooks/pre-receive"
 after=$(head_id)
 run --yes

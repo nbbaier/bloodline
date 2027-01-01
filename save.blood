@@ -15,6 +15,17 @@ priv fn repo_name(path: str, at: Places) -> Option<str> {
     .None
 }
 
+/// A deleted file can still be in the index or HEAD. A new package list may be in neither.
+priv fn save_match(file: str, at: Places, lists: Vec<PackageList>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    if touches_git(file) { fail Stop { msg: "can't save paths inside .git" } }
+    if kind_at(std.path.join(at.repo, file))?.is_some() { return true }
+    for list in lists { if is_at_or_under(list.file, file) { return true } }
+    let known = git_out(at.repo, ["--literal-pathspecs", "ls-files", "-z", "--with-tree=HEAD", "--", file.clone()]) catch {
+        Stop { .. } => git_out(at.repo, ["--literal-pathspecs", "ls-files", "-z", "--", file.clone()])?,
+    }
+    !known.is_empty()
+}
+
 /// Keep repository symlinks as paths in their own right. Outside the repository, follow a
 /// home link (including a whole folder), then try the spelling relative to the repository.
 priv fn save_path(raw: str, at: Places, lists: Vec<PackageList>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Stop, std.sys.IoError } {
@@ -24,21 +35,13 @@ priv fn save_path(raw: str, at: Places, lists: Vec<PackageList>) -> str needs { 
     if name.is_none() {
         if kind_at(path)? is .Some(.Symlink) { name = repo_name(link_target(path)?, at) }
         if name.is_none() && real_path(path) is .Some(real) { name = repo_name(real, at) }
-    } else if relative && name is .Some(file) && kind_at(path)?.is_none() {
-        // A deleted file or a new package list can still belong to this folder.
-        let known = git_out(at.repo, ["--literal-pathspecs", "ls-files", "-z", "--with-tree=HEAD", "--", file.clone()]) catch {
-            Stop { .. } => git_out(at.repo, ["--literal-pathspecs", "ls-files", "-z", "--", file.clone()])?,
-        }
-        let planned = false
-        for list in lists { if is_at_or_under(list.file, file) { planned = true } }
-        if known.is_empty() && !planned { name = .None }
     }
-    if name.is_none() && relative {
-        name = repo_name(std.path.normalize(std.path.join(at.repo, raw)), at)
+    if name is .Some(file) && save_match(file, at, lists)? { return file.clone() }
+    if relative {
+        let fallback = std.path.normalize(std.path.join(at.repo, raw))
+        if repo_name(fallback, at) is .Some(file) && save_match(file, at, lists)? { return file.clone() }
     }
-    let .Some(file) = name else { fail Stop { msg: "$raw isn't in the repository or linked to it" } }
-    if touches_git(file) { fail Stop { msg: "can't save paths inside .git" } }
-    file
+    fail Stop { msg: "$raw doesn't match a repository path or package list" }
 }
 
 priv struct Refresh {
@@ -205,7 +208,7 @@ priv fn push_saved(repo: str, up: Upstream, committed: bool, allow: bool) needs 
         }
     }
     let _ = save_git(repo, "", ["push", "--no-follow-tags", "--", up.remote.clone(), "$tip:${up.branch}"]) catch {
-        Stop { .. } => fail Stop { msg: "the commit was kept locally but wasn't pushed. Run 'bloodline save' to try again" },
+        Stop { .. } => fail Stop { msg: "the commit was kept locally but wasn't pushed. Run 'git push' to see why, or 'bloodline save' to try again" },
     }
     say("Pushed commits.")
 }
@@ -216,7 +219,29 @@ priv fn question(commit: bool, push: bool) -> str {
     else { "Commit these changes? [y/N] " }
 }
 
-priv fn save(plan: Plan, at: Places, lists: Vec<PackageList>, args: SaveArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+/// Wait for a complete terminal line or an interrupt. Return through save's normal
+/// error path so closing a terminal also puts the package lists and Git index back.
+priv fn save_answer(prompt: str, signals: std.sys.SignalWatcher) -> str needs { std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { Stop, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 0 }, readable)?
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail Stop { msg: "can't watch for interrupts" } }
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, readable)?
+    std.sys.Stdio.write_out(prompt)?
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut poll, mut events, .None)? == 0 {}
+    for event in events {
+        if event.token.raw == 1 {
+            let _ = std.sys.Signals.try_recv(signals)?
+            fail Stop { msg: "save interrupted" }
+        }
+        if event.hangup || event.error { fail Stop { msg: "save interrupted" } }
+    }
+    ask("")
+}
+
+priv fn save(plan: Plan, at: Places, lists: Vec<PackageList>, args: SaveArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Poll, std.sys.Signals } fails { Stop, std.sys.IoError } {
     let repo = at.repo.clone()
     let index = save_index(repo)?
     let paths: Vec<str> = []
@@ -225,10 +250,15 @@ priv fn save(plan: Plan, at: Places, lists: Vec<PackageList>, args: SaveArgs) ->
     if args.push { upstream = .Some(fetch_upstream(repo)?) }
 
     let lock = "$index.lock"
-    let fd = std.sys.Fs.open(lock, .CreateNew)?
-    std.sys.Fs.close(move fd)?
+    let signals = std.sys.Signals.open([.Int, .Hup, .Term])?
+    defer signals.close()?
+    let fd = std.sys.Fs.open(lock, .CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail Stop { msg: "$lock exists. Another Git command is running or a previous one was interrupted. If nothing is running, remove the lock file and try again" },
+        _ => ?,
+    }
     let installed = false
     defer { if !installed { let _ = try std.sys.Fs.remove(lock) } }
+    std.sys.Fs.close(move fd)?
     let edits: Vec<Refresh> = []
     let committed = false
     errdefer { if !committed { restore_lists(edits) } }
@@ -273,17 +303,31 @@ priv fn save(plan: Plan, at: Places, lists: Vec<PackageList>, args: SaveArgs) ->
     }
     if !args.yes {
         if !std.sys.Stdio.is_tty(0) { fail Stop { msg: "save needs a terminal or --yes" } }
-        let answer = ask(question(commit, push))
+        let answer = save_answer(question(commit, push), signals)?
         if answer != "y" && answer != "yes" { restore_lists(edits); return 1 }
     }
+    if std.sys.Signals.try_recv(signals)?.is_some() { fail Stop { msg: "save interrupted" } }
     if commit {
         let message = args.message ?? "chore: sync dotfiles"
-        let _ = save_git(repo, staged, ["commit", "-m", message.clone()])?
+        let _ = save_git(repo, staged, ["commit", "-m", message.clone()]) catch {
+            Stop { .. } => fail Stop { msg: "Git or a commit hook refused the commit. Run 'git commit' by hand to see why" },
+        }
         committed = true
+        // Hooks may have formatted and re-staged selected files in the partial index.
+        // Copy those entries back without touching other paths staged before save.
+        if staged != lock {
+            let tree = save_git(repo, staged, ["write-tree"])?.trim()
+            let reset: Vec<str> = ["--literal-pathspecs", "reset", "-q", tree, "--"]
+            for path in paths { reset.push(path.clone()) }
+            let _ = save_git(repo, lock, reset)?
+        }
         std.sys.Fs.rename(lock, index)?
         installed = true
         say("Committed changes.")
     }
-    if push && upstream is .Some(up) { push_saved(repo, up, committed, args.allow_secrets)? }
+    if push && upstream is .Some(up) {
+        if std.sys.Signals.try_recv(signals)?.is_some() { fail Stop { msg: "save interrupted before pushing" } }
+        push_saved(repo, up, committed, args.allow_secrets)?
+    }
     0
 }

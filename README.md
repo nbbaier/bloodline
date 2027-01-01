@@ -103,7 +103,8 @@ commits, or use `--push` (`-p`) to commit and push in one go. The default commit
 By default, the commit includes every change in the repository, including deletions and new
 files Git doesn't ignore. To limit the commit and the package lists refreshed, give one or more
 repository files, folders or linked paths in your home folder. Relative paths are tried from the
-current folder first, then the repository root. Other changes stay as they were, including
+current folder first, then the repository root. A path that matches no file, folder, Git entry
+or configured package list stops the save. Other changes stay as they were, including
 anything staged outside those paths. With paths, even a save with nothing to commit only
 pushes if you pass `--push`. A push always includes earlier unpushed commits.
 
@@ -124,7 +125,8 @@ required without a terminal. It still checks for secrets.
 
 A successful save or nothing to do exits 0. Saying no exits 1. An error exits 2. If a save
 stops before committing, it puts package lists back, including local edits, and leaves staged
-changes alone. If the push fails, the commit stays local. Run `bloodline save` again to retry.
+changes alone. This also applies if you interrupt the confirmation prompt or close the terminal.
+If the push fails, the commit stays local. Run `bloodline save` again to retry.
 
 ### Fix
 
