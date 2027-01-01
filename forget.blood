@@ -115,7 +115,7 @@ pub fn check_shared_source(w: Wanted, wanted: Vec<Wanted>, at: Places) fails { S
     }
     if !others.is_empty() {
         let rel = std.path.relative(at.repo, w.source)
-        fail Stop { msg: "$rel is also linked at ${std.text.join(others, ", ")}" }
+        fail Stop { msg: "$rel is also linked at ${std.text.join(others, ", ")}, so it has to stay in the repository" }
     }
 }
 
