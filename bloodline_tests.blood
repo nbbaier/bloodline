@@ -12,7 +12,7 @@ priv const CONFIG: str = "[[link]]\nfrom = 'config'\nto = '~/.config'\n[[link]]\
 priv fn why(text: str) -> str { try { let _ = parse_config(text, "/h")?; "" } catch { Stop { msg } => msg } }
 
 test "a folder links each file, and a more specific entry wins" {
-    let entries = parse_config(CONFIG, "/h")?
+    let entries = parse_config(CONFIG, "/h")?.links
     let w = expand(entries, ["config/a", "config/b c/d", "config/kar/k.json", "z/.zshenv", "README.md"], "/r")?
     assert w == [
         Wanted { source: "/r/config/a", target: "/h/.config/a" },
@@ -29,7 +29,7 @@ test "a bad config is refused rather than read as fewer links" {
     assert why("[[link]]\nfrom = 'a'\nto = 'a'\n").contains("must start with")
     assert why("[[link]]\nfrom = 'a'\nto = '~/a'\nwhole = 'false'\n").contains("true or false")
     assert why("[[link]]\nfrom = 'a'\nto = '~/Library/Preferences/x.plist'\n").contains("defaults")
-    let missing = try { let _ = expand(parse_config(CONFIG, "/h")?, ["config/a"], "/r")?; "" } catch { Stop { msg } => msg }
+    let missing = try { let _ = expand(parse_config(CONFIG, "/h")?.links, ["config/a"], "/r")?; "" } catch { Stop { msg } => msg }
     assert missing.contains("no files at 'config/kar'")
     let entries: Vec<Entry> = [Entry { from: "a", to: "/h/a" }, Entry { from: "b", to: "/h/a/b" }]
     let nested = try { let _ = expand(entries, ["a", "b"], "/r")?; "" } catch { Stop { msg } => msg }

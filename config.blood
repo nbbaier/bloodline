@@ -22,6 +22,13 @@ pub struct Wanted {
     pub whole: bool = false
 }
 
+/// What `bloodline.toml` asks for.
+pub struct Config {
+    pub links: Vec<Entry>
+    /// The package lists. Only `status --packages` runs their commands.
+    pub packages: Vec<PackageList>
+}
+
 pub fn is_under(path: str, dir: str) -> bool {
     path.len() > dir.len() && path.starts_with(dir) && path[dir.len()..path.len()].starts_with("/")
 }
@@ -51,7 +58,7 @@ priv fn clean_from(raw: str) -> Option<str> {
     .Some(path)
 }
 
-pub fn parse_config(text: str, home: str) -> Vec<Entry> fails { Stop } {
+pub fn parse_config(text: str, home: str) -> Config fails { Stop } {
     let doc = toml.parse(text) catch {
         toml.Error { line, msg, .. } => fail Stop { msg: "bloodline.toml line $line: $msg" }
     }
@@ -73,7 +80,21 @@ pub fn parse_config(text: str, home: str) -> Vec<Entry> fails { Stop } {
         entries.push(Entry { from, to, whole: item.get_bool("whole") ?? false })
     }
     if entries.is_empty() { fail Stop { msg: "bloodline.toml has no [[link]] entries" } }
-    entries
+    let packages: Vec<PackageList> = []
+    let seen_files: Set<str> = Set.new()
+    for item in doc.get_array("packages") ?? [] {
+        let .Some(raw_file) = item.get_str("file") else { fail Stop { msg: "bloodline.toml: a [[packages]] entry has no 'file'" } }
+        let command = item.get_str("command") ?? ""
+        if command.trim().is_empty() { fail Stop { msg: "bloodline.toml: the package list '$raw_file' has no 'command'" } }
+        let .Some(file) = clean_from(raw_file) else {
+            fail Stop { msg: "bloodline.toml: a package list's 'file' must be a path inside the repository, not '$raw_file'" }
+        }
+        if !seen_files.insert(file.clone()) {
+            fail Stop { msg: "bloodline.toml: two [[packages]] entries both use '$file'" }
+        }
+        packages.push(PackageList { file, command })
+    }
+    Config { links: entries, packages }
 }
 
 /// The length of the most specific `from` that covers `file`.

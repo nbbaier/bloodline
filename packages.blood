@@ -1,0 +1,146 @@
+/// Compares each package list in `bloodline.toml` with what is installed. Nothing in this file changes anything.
+namespace bloodline
+
+/// One `[[packages]]` entry from `bloodline.toml`.
+@derive(Eq, Show)
+pub struct PackageList {
+    /// Where the list is saved, relative to the repository.
+    pub file: str
+    /// A shell pipeline that prints the packages installed with one tool, one per line.
+    pub command: str
+}
+
+/// How a package list differs from what is installed. Both are sorted and without duplicates.
+@derive(Eq, Show)
+pub struct Drift {
+    /// Installed but not in the list.
+    pub not_saved: Vec<str>
+    /// In the list but not installed.
+    pub not_installed: Vec<str>
+}
+
+/// The packages named in a list or in a command's output, sorted: blank lines, `#` comments and
+/// whitespace at the ends of a line don't count, and neither does the order.
+pub fn names(text: str) -> Vec<str> {
+    let found: Set<str> = Set.new()
+    for line in text.split("\n") {
+        let name = line.trim()
+        if !name.is_empty() && !name.starts_with("#") { found.insert(name) }
+    }
+    let sorted: Vec<str> = []
+    for name in found.items_view() { sorted.push(name.clone()) }
+    sorted.sort()
+    sorted
+}
+
+/// Compares a saved list with what is installed, as sets of lines. No tool's format is understood,
+/// so a line that changed is one package not saved and one not installed.
+pub fn compare(saved: str, installed: str) -> Drift {
+    let want = names(saved)
+    let have = names(installed)
+    let not_saved: Vec<str> = []
+    for name in have {
+        if !want.contains(name.clone()) { not_saved.push(name.clone()) }
+    }
+    let not_installed: Vec<str> = []
+    for name in want {
+        if !have.contains(name.clone()) { not_installed.push(name.clone()) }
+    }
+    Drift { not_saved, not_installed }
+}
+
+/// The shell command that prints what is installed for `list`. It runs with `pipefail` from the
+/// repository root, so a tool that fails partway through a pipeline is a failure, not a short list.
+pub fn command(list: PackageList, at: Places) -> std.sys.Command {
+    let cmd = std.sys.command("bash")
+    cmd.args.push("-o")
+    cmd.args.push("pipefail")
+    cmd.args.push("-c")
+    cmd.args.push(list.command.clone())
+    cmd.cwd = at.repo.clone()
+    cmd
+}
+
+/// The content of a package list's file.
+@derive(Eq, Show)
+pub enum Saved {
+    /// `exists` is false when there is no file yet, so the list is empty.
+    Read { text: str, exists: bool }
+    /// The file is there but can't be read.
+    Unreadable { why: str }
+}
+
+pub fn saved(list: PackageList, at: Places) -> Saved needs { std.sys.Fs } {
+    let path = std.path.join(at.repo, list.file)
+    try { .Read { text: std.sys.Fs.read_text(path)?, exists: true } } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound | .NotDir => .Read { text: "", exists: false },
+            _ => .Unreadable { why: "can't read the file: ${kind.message()}" },
+        },
+        std.Malformed { .. } => .Unreadable { why: "the file isn't text" },
+    }
+}
+
+/// `exit 127: bash: npm: command not found`: how a command ended, and the last non-empty line of stderr.
+priv fn failure(output: std.sys.Output) -> str {
+    let status = if output.status is .Code(c) { "exit $c" } else if output.status is .Signal(n) { "stopped by signal $n" } else { "unknown exit status" }
+    let last = ""
+    for line in output.stderr.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { last = trimmed }
+    }
+    if last.is_empty() { status } else { "$status: $last" }
+}
+
+/// The lines `status --packages` prints about `list` once its command has run, and the exit code
+/// the list calls for: 0 when it matches, 1 for drift and 2 when it couldn't be checked.
+pub fn list_report(list: PackageList, output: std.sys.Output, at: Places) -> (Vec<str>, u8) needs { std.sys.Fs } {
+    if !(output.status is .Code(c) && c == 0) { return (["${list.file}: couldn't check (${failure(output)})"], 2) }
+    let (text, exists) = match saved(list, at) {
+        .Read { text, exists } => (text, exists),
+        .Unreadable { why } => return (["${list.file}: couldn't check ($why)"], 2),
+    }
+    let drift = compare(text, output.stdout)
+    let counts: Vec<str> = []
+    if !drift.not_saved.is_empty() { counts.push("${drift.not_saved.len()} not saved") }
+    if !drift.not_installed.is_empty() { counts.push("${drift.not_installed.len()} not installed") }
+    if counts.is_empty() {
+        if exists { return ([], 0) }
+        return (["${list.file}: the file doesn't exist yet, and nothing is installed"], 0)
+    }
+    let note = if exists { "" } else { " (the file doesn't exist yet)" }
+    let lines: Vec<str> = ["${list.file}: ${std.text.join(counts, ", ")}$note"]
+    for name in drift.not_saved { lines.push("  not saved      $name") }
+    for name in drift.not_installed { lines.push("  not installed  $name") }
+    (lines, 1)
+}
+
+priv fn summary(matching: u64, total: u64) -> str {
+    let lists = count(total, "package list matches", "package lists match")
+    if matching == total { "All $lists." } else { "$matching of $lists." }
+}
+
+/// Prints every list that needs attention, after running their commands at the same time.
+/// Returns 2 if any list couldn't be checked, 1 for drift, otherwise 0.
+pub fn check_lists(lists: Vec<PackageList>, at: Places) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmds: Vec<std.sys.Command> = []
+    for list in lists { cmds.push(command(list, at)) }
+    let outputs = try { std.sys.run_batch(cmds, std.num.min(lists.len(), 8))? } catch {
+        std.sys.IoError { kind, .. } => {
+            // Nothing else can start either, since every command is bash.
+            for list in lists { say("${list.file}: couldn't check (could not run bash: ${kind.message()})") }
+            say(summary(0, lists.len()))
+            return 2
+        },
+    }
+    let code: u8 = 0
+    let matching: u64 = 0
+    for i in 0..lists.len() {
+        let (lines, c) = list_report(lists[i].clone(), outputs[i].clone(), at)
+        for line in lines { say(line) }
+        if c == 2 { code = 2 } else if c == 1 && code == 0 { code = 1 }
+        if c == 0 { matching += 1 }
+    }
+    say(summary(matching, lists.len()))
+    code
+}

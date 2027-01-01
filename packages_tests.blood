@@ -1,0 +1,60 @@
+namespace bloodline
+
+priv const LINK: str = "[[link]]\nfrom = 'a'\nto = '~/a'\n"
+
+priv fn output(code: u8, move stdout: str, move stderr: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code }, stdout, stderr }
+}
+
+test "package lists are compared as sets of lines, without understanding any tool's format" {
+    assert names("# tools\n\nb \n  a\na\n# more\n") == ["a", "b"]
+    assert names("a\r\nb\r\n") == ["a", "b"]
+    let drift = compare("a\nb\nc\n", "b\nc\nd\ne\n")
+    assert drift.not_saved == ["d", "e"] && drift.not_installed == ["a"]
+    let same = compare("", "")
+    assert same.not_saved.is_empty() && same.not_installed.is_empty()
+    // A changed option is one line not saved and one not installed.
+    let changed = compare("tool \"one\" --with-option\n", "tool \"one\"\n")
+    assert changed.not_saved == ["tool \"one\""] && changed.not_installed == ["tool \"one\" --with-option"]
+}
+
+test "a [[packages]] entry needs a file inside the repository and a command" {
+    assert why("${LINK}[[packages]]\ncommand = 'x'\n").contains("has no 'file'")
+    assert why("${LINK}[[packages]]\nfile = 'p'\n").contains("has no 'command'")
+    assert why("${LINK}[[packages]]\nfile = 'p'\ncommand = '  '\n").contains("has no 'command'")
+    assert why("${LINK}[[packages]]\nfile = '/p'\ncommand = 'x'\n").contains("inside the repository")
+    assert why("${LINK}[[packages]]\nfile = '../p'\ncommand = 'x'\n").contains("inside the repository")
+    assert why("${LINK}[[packages]]\nfile = 'p'\ncommand = 'x'\n[[packages]]\nfile = './p'\ncommand = 'y'\n").contains("both use 'p'")
+    assert why("${LINK}[[packages]]\nfile = 'p'\ncommand = 'x'\n").is_empty()
+    let config = parse_config("${LINK}[[packages]]\nfile = 'p'\ncommand = 'x | y'\n", "/h")?
+    assert config.links == [Entry { from: "a", to: "/h/a" }]
+    assert config.packages == [PackageList { file: "p", command: "x | y" }]
+    assert parse_config(CONFIG, "/h")?.packages.is_empty()
+}
+
+test "each list reports drift, a missing file or a command that failed, and nothing for a match" {
+    provide { std.sys.MemFs } {
+        let at = places()
+        put("/h/.dotfiles/packages/tools", "a\nb\nc\n")?
+        let tools = PackageList { file: "packages/tools", command: "" }
+        let both = list_report(tools, output(0, "b\nc\nd\ne\n", ""), at)
+        assert both == (["packages/tools: 2 not saved, 1 not installed", "  not saved      d", "  not saved      e", "  not installed  a"], 1)
+        let (none, code) = list_report(tools, output(0, "c\nb\n\n# a comment\na\n", ""), at)
+        assert none.is_empty() && code == 0
+        // The output of a failed command is never compared with the list, and only the last stderr line is shown.
+        let failed = list_report(tools, output(1, "b\nc\nd\n", "warning 1\nwarning 2\nnpm: command not found\n\n"), at)
+        assert failed == (["packages/tools: couldn't check (exit 1: npm: command not found)"], 2)
+        assert list_report(tools, output(127, "", ""), at) == (["packages/tools: couldn't check (exit 127)"], 2)
+        let fresh = PackageList { file: "packages/new", command: "" }
+        let unsaved = list_report(fresh, output(0, "a\nb\n", ""), at)
+        assert unsaved == (["packages/new: 2 not saved (the file doesn't exist yet)", "  not saved      a", "  not saved      b"], 1)
+        let empty = list_report(fresh, output(0, "", ""), at)
+        assert empty == (["packages/new: the file doesn't exist yet, and nothing is installed"], 0)
+    }
+}
+
+test "each command runs with bash and pipefail from the repository root" {
+    let cmd = command(PackageList { file: "packages/p", command: "tool list | cut -d' ' -f1" }, places())
+    assert cmd.program == "bash" && cmd.cwd == "/h/.dotfiles"
+    assert cmd.args == ["-o", "pipefail", "-c", "tool list | cut -d' ' -f1"]
+}
