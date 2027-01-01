@@ -26,6 +26,9 @@ bloodline apply
 bloodline undo --dry-run     # or -n
 bloodline undo
 bloodline add ~/.foorc
+bloodline save
+bloodline save --push        # or -p
+bloodline save ~/.zshenv config -m "Update shell and app settings"
 ```
 
 `status` lists links that need attention, then uncommitted changes and unpushed commits. It changes
@@ -89,6 +92,41 @@ can't be used with `--short`, and `--packages` without any `[[packages]]` entrie
 
 `status --packages` exits 2 if any list couldn't be checked, even when there is also drift, and 1 for
 drift. It changes nothing.
+
+### Save
+
+`bloodline save` refreshes package lists, shows the diff and asks whether to commit. A plain
+save with changes commits locally. Run it again with nothing to commit to push unpushed
+commits, or use `--push` (`-p`) to commit and push in one go. The default commit message is
+`chore: sync dotfiles`. Use `-m "message"` to choose another. Git hooks run as usual.
+
+By default, the commit includes every change in the repository, including deletions and new
+files Git doesn't ignore. To limit the commit and the package lists refreshed, give one or more
+repository files, folders or linked paths in your home folder. Relative paths are tried from the
+current folder first, then the repository root. A path that matches no file, folder, Git entry
+or configured package list stops the save. Other changes stay as they were, including
+anything staged outside those paths. With paths, even a save with nothing to commit only
+pushes if you pass `--push`. A push always includes earlier unpushed commits.
+
+A package list with drift is replaced with the command's output. Missing lists are created.
+Order and comments alone don't cause a rewrite. A failed command prints a warning and skips
+that list. If a real file has replaced a link, `save` suggests `bloodline fix`. The live edits
+aren't in the repository and won't be saved.
+
+Before pushing, `save` fetches the branch's upstream and stops if it can't reach it or you're
+behind. Pull first if needed. A local commit needs no remote. Finish a merge or rebase before
+saving.
+
+The same rough check as `add` and `fix` looks for passwords and keys in added lines and files.
+Before a push it also checks each unpushed commit, even if a later commit removed the secret.
+Warnings name the place and kind, and matching lines are redacted from the diff. Use
+`--allow-secrets` only after checking the changes yourself. `--yes` skips the question and is
+required without a terminal. It still checks for secrets.
+
+A successful save or nothing to do exits 0. Saying no exits 1. An error exits 2. If a save
+stops before committing, it puts package lists back, including local edits, and leaves staged
+changes alone. This also applies if you interrupt the confirmation prompt or close the terminal.
+If the push fails, the commit stays local. Run `bloodline save` again to retry.
 
 ### Fix
 

@@ -25,7 +25,7 @@ pub struct Wanted {
 /// What `bloodline.toml` asks for.
 pub struct Config {
     pub links: Vec<Entry>
-    /// The package lists. Only `status --packages` runs their commands.
+    /// The package lists. `status --packages` and `save` run their commands.
     pub packages: Vec<PackageList>
 }
 
@@ -108,6 +108,11 @@ priv fn best_match(entries: Vec<Entry>, file: str) -> u64 {
 
 /// Every link `entries` ask for, given the repository's files. Sorted by target.
 pub fn expand(entries: Vec<Entry>, files: Vec<str>, repo: str) -> Vec<Wanted> fails { Stop } {
+    expand_links(entries, files, repo, false)?
+}
+
+/// A save can include the deletion of the last managed file under a link.
+priv fn expand_links(entries: Vec<Entry>, files: Vec<str>, repo: str, saving: bool) -> Vec<Wanted> fails { Stop } {
     let wanted: Vec<Wanted> = []
     for e in entries {
         let found = false
@@ -118,6 +123,7 @@ pub fn expand(entries: Vec<Entry>, files: Vec<str>, repo: str) -> Vec<Wanted> fa
             let target = if file == e.from { e.to.clone() } else { "${e.to}${file[e.from.len()..file.len()]}" }
             wanted.push(Wanted { source: std.path.join(repo, file), target })
         }
+        if !found && saving { continue }
         if !found { fail Stop { msg: "bloodline.toml: the repository has no files at '${e.from}'" } }
         if e.whole { wanted.push(Wanted { source: std.path.join(repo, e.from), target: e.to.clone(), whole: true }) }
     }

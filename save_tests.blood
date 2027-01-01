@@ -1,0 +1,33 @@
+namespace bloodline
+
+test "save selection includes a whole path component and its descendants" {
+    assert selected("packages/one", [])
+    assert selected("packages/one", ["."])
+    assert selected("packages/one", ["other", "packages"])
+    assert selected("packages/one", ["packages/one"])
+    assert !selected("packages/one", ["package", "packages/o"])
+    assert !selected("packages", ["packages/one"])
+}
+
+test "save asks one question naming the action" {
+    assert question(true, false) == "Commit these changes? [y/N] "
+    assert question(true, true) == "Commit these changes and push all unpushed commits? [y/N] "
+    assert question(false, true) == "Push unpushed commits? [y/N] "
+}
+
+test "check added lines including plus signs, hide removed secrets and hunk context" {
+    let token = "ghp_abcdefghijklmnop"
+    let raw = ":100644 100644 abc def M\u{0}a b\u{0}\u{0}diff --git a/a b b/a b\n--- a/a b\n+++ b/a b\n"
+    let clean = review_diff("${raw}@@ -9 +9 @@ $token\n-$token\n+clean\n", "")?
+    assert clean.warnings.is_empty() && !clean.patch.contains(token)
+    let added = review_diff("${raw}@@ -9 +9,2 @@\n-old\n+ok\n+++ $token\n", "commit xyz: ")?
+    assert added.warnings == ["commit xyz: a b: line 10: something that looks like an access token"]
+    assert !added.patch.contains(token) && added.patch.contains("+ok")
+}
+
+test "check new sensitive filenames even for empty files and allow deleting them" {
+    let raw = ":000000 100644 000 abc A\u{0}.env\u{0}:100644 000000 abc 000 D\u{0}.netrc\u{0}\u{0}"
+    let review = review_diff("${raw}diff --git a/.env b/.env\nnew file mode 100644\ndiff --git a/.netrc b/.netrc\ndeleted file mode 100644\n", "")?
+    assert review.warnings.len() == 1 && review.warnings[0].contains(".env")
+    assert (try review_diff("unexpected format", "")).is_err()
+}

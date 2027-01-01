@@ -1,0 +1,74 @@
+/// Review the contents Git will commit, including new files and each outgoing commit.
+namespace bloodline
+
+priv struct SaveDiff {
+    patch: str = ""
+    warnings: Vec<str> = []
+}
+
+priv fn record_findings(mut review: SaveDiff, found: Vec<Finding>, place: str, number: u64) {
+    for f in found {
+        let line = if number == 0 { "" } else { "line $number: " }
+        review.warnings.push("$place: $line${f.what}")
+    }
+}
+
+/// The raw records give exact, NUL-delimited names even for paths Git quotes in the patch.
+/// With renames off there's one path per record, in patch order. Only additions count for
+/// the check. Redact removals too, and omit the optional source text after a hunk header.
+priv fn review_diff(raw: str, label: str) -> SaveDiff fails { Stop } {
+    let review = SaveDiff {}
+    if raw.is_empty() { return review }
+    let bad = Stop { msg: "couldn't check the Git diff for secrets" }
+    let split = raw.find("\u{0}\u{0}") catch { NotFound { .. } => fail bad }
+    let records = std.text.split(raw[0..split].clone(), "\u{0}")
+    let files = std.text.split(raw[split + 2..raw.len()].clone(), "\ndiff --git ")
+    if records.len() != 2 * files.len() { fail bad }
+    for i in 0..files.len() {
+        let file = records[2 * i + 1].clone()
+        let place = "$label$file"
+        if !records[2 * i].ends_with(" D") { record_findings(mut review, find_secrets(file, ""), place, 0) }
+        let binary_file = files[i].contains("\u{0}")
+        let number: u64 = 0
+        let hunk = false
+        if binary_file { review.patch.push("Binary file changed: $file\n") }
+        else if i > 0 { review.patch.push("diff --git ") }
+        for line in files[i].lines() {
+            let display = line.clone()
+            if line.starts_with("@@ ") {
+                let end = line.find(" @@") catch { NotFound { .. } => fail bad }
+                display = line[0..end + 3].clone()
+                let fields = display.split(" ")
+                if fields.len() < 4 || !fields[2].starts_with("+") { fail bad }
+                let start = fields[2].replace("+", "").split(",")
+                number = std.num.parse_u64(start[0]) catch { std.Malformed { .. } | std.Overflow { .. } => fail bad }
+                hunk = true
+            } else if hunk && (line.starts_with("+") || line.starts_with("-")) {
+                let found = find_secrets("", line[1..line.len()])
+                if line.starts_with("+") {
+                    record_findings(mut review, found, place, number)
+                    number += 1
+                }
+                if !found.is_empty() { display = "${line[0..1]}[redacted]" }
+            } else if hunk && line.starts_with(" ") {
+                number += 1
+                if !find_secrets("", line).is_empty() { display = " [redacted]" }
+            }
+            if !binary_file { review.patch.push("$display\n") }
+        }
+    }
+    review
+}
+
+priv fn save_diff(repo: str, index: str, commit: str) -> SaveDiff needs { std.sys.Process } fails { Stop } {
+    let args: Vec<str> = if commit.is_empty() { ["diff", "--cached"] } else {
+        ["diff-tree", "--root", "-r", "--no-commit-id", "--diff-merges=first-parent"]
+    }
+    for flag in ["--raw", "-z", "-p", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-U0", "--ignore-submodules=none", "--submodule=short"] {
+        args.push(flag.clone())
+    }
+    if !commit.is_empty() { args.push(commit.clone()) }
+    args.push("--")
+    let label = if commit.is_empty() { "" } else { "commit $commit: " }
+    review_diff(save_git(repo, index, args)?, label)?
+}
