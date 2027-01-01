@@ -661,6 +661,37 @@ to = "~/.cfg"
 T
 run apply
 ok 'apply links the single file under the cfg folder entry' '[ $rc = 0 ] && [ "$(readlink "$HOME/.cfg/app/b.conf")" = "$FR/cfg/app/b.conf" ]'
+
+# Refuses forgetting a file whose repository source is also linked at another target.
+printf 'a = 1\n' > "$FR/cfg/app/a.conf"
+printf 'z = 1\n' > "$FR/dup.rc"
+saved_toml=$(cat "$FR/bloodline.toml")
+cat >> "$FR/bloodline.toml" <<'T'
+
+[[link]]
+from = "cfg"
+to = "~/mirror"
+
+[[link]]
+from = "dup.rc"
+to = "~/.dup1"
+
+[[link]]
+from = "dup.rc"
+to = "~/.dup2"
+T
+run apply
+ok 'apply links shared sources to multiple targets' '[ $rc = 0 ] && [ "$(readlink "$HOME/mirror/app/a.conf")" = "$FR/cfg/app/a.conf" ] && [ "$(readlink "$HOME/.dup2")" = "$FR/dup.rc" ]'
+before=$(tree)
+run forget "$HOME/.cfg/app/a.conf"
+ok 'forget refuses a folder file whose repository copy is also linked elsewhere' '[ $rc = 2 ] && [[ $out == *"~/mirror/app/a.conf"* ]] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.dup1"
+ok 'forget refuses an individual file whose repository copy is also linked elsewhere' '[ $rc = 2 ] && [[ $out == *"~/.dup2"* ]] && [ "$before" = "$(tree)" ]'
+printf '%s\n' "$saved_toml" > "$FR/bloodline.toml"
+rm "$FR/cfg/app/a.conf" "$FR/dup.rc"
+run apply
+ok 'clean up shared-source links before last-file test' '[ $rc = 0 ] && [ ! -L "$HOME/mirror/app/a.conf" ] && [ ! -L "$HOME/.dup1" ]'
+
 cat > "$sh/expected-last.toml" <<'T'
 # top comment
 [[link]]

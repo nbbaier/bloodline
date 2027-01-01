@@ -102,6 +102,23 @@ pub fn entry_to_remove(entries: Vec<Entry>, w: Wanted, repo_all: Vec<str>, repo:
     .EmptyFolder { index: i, from: from.clone() }
 }
 
+/// Refuse if another target in `wanted` also uses `w.source` (or anything inside it for a whole
+/// folder), so moving `w.source` out of the repository cannot leave another link dangling.
+pub fn check_shared_source(w: Wanted, wanted: Vec<Wanted>, at: Places) fails { Stop } {
+    let others: Vec<str> = []
+    for other in wanted {
+        if other.target == w.target { continue }
+        let overlaps = other.source == w.source ||
+            (w.whole && is_under(other.source, w.source)) ||
+            (other.whole && is_under(w.source, other.source))
+        if overlaps { others.push(tilde(other.target, at.home)) }
+    }
+    if !others.is_empty() {
+        let rel = std.path.relative(at.repo, w.source)
+        fail Stop { msg: "$rel is also linked at ${std.text.join(others, ", ")}" }
+    }
+}
+
 /// Check that the edited config still parses, expands cleanly without the forgotten file(s), and
 /// no longer links anything at or overlapping `w.target`.
 pub fn check_after_forget(edited_text: str, w: Wanted, repo_all: Vec<str>, at: Places) fails { Stop } {
@@ -245,6 +262,7 @@ priv fn forget(plan: Plan, wanted: Vec<Wanted>, record: Vec<str>, at: Places, ar
     let link_ver = version(path)?
     let link_raw = std.sys.Fs.read_link(path)?
     let saved = version(w.source)?
+    check_shared_source(w, wanted, at)?
     let repo_all = repo_files(at.repo)?
     let config_edit = entry_to_remove(entries, w, repo_all, at.repo)
     let edits_config = !(config_edit is .Keep)

@@ -81,6 +81,32 @@ test "forgetting the last file under a folder entry removes only that entry and 
     }
 }
 
+test "check_shared_source refuses when another target uses the same repository file or folder" {
+    let at = places()
+    // Two file-by-file folder entries sharing `cfg`.
+    let w1 = Wanted { source: "${at.repo}/cfg/app/a.conf", target: "/h/.config/app/a.conf" }
+    let w2 = Wanted { source: "${at.repo}/cfg/app/a.conf", target: "/h/mirror/app/a.conf" }
+    let w3 = Wanted { source: "${at.repo}/cfg/app/b.conf", target: "/h/.config/app/b.conf" }
+    let shared_msg = try { check_shared_source(w1, [w1.clone(), w2.clone(), w3.clone()], at)?; "" } catch { Stop { msg } => msg }
+    assert shared_msg.contains("cfg/app/a.conf") && shared_msg.contains("~/mirror/app/a.conf")
+    // Unshared file passes.
+    check_shared_source(w3, [w1, w2, w3.clone()], at)?
+    // Single file linked to multiple targets names all other targets.
+    let z1 = Wanted { source: "${at.repo}/zsh/.zshrc", target: "/h/.zshrc" }
+    let z2 = Wanted { source: "${at.repo}/zsh/.zshrc", target: "/h/.zshrc2" }
+    let z3 = Wanted { source: "${at.repo}/zsh/.zshrc", target: "/h/.zshrc3" }
+    let multi_msg = try { check_shared_source(z1, [z1.clone(), z2, z3], at)?; "" } catch { Stop { msg } => msg }
+    assert multi_msg.contains("~/.zshrc2") && multi_msg.contains("~/.zshrc3")
+    // Whole folder whose contents are also linked elsewhere is refused.
+    let kw = Wanted { source: "${at.repo}/whole/kar", target: "/h/.config/kar", whole: true }
+    let kc = Wanted { source: "${at.repo}/whole/kar/k.json", target: "/h/.k.json" }
+    let whole_msg = try { check_shared_source(kw, [kw.clone(), kc.clone()], at)?; "" } catch { Stop { msg } => msg }
+    assert whole_msg.contains("~/.k.json")
+    // A file inside a whole folder linked elsewhere is also refused.
+    let inner_msg = try { check_shared_source(kc, [kw, kc.clone()], at)?; "" } catch { Stop { msg } => msg }
+    assert inner_msg.contains("~/.config/kar")
+}
+
 test "check_after_forget rejects configs that still link the path or become invalid" {
     let at = places()
     // Valid after removing an individual entry.
