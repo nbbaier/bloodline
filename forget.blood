@@ -142,6 +142,24 @@ pub fn check_after_forget(edited_text: str, w: Wanted, repo_all: Vec<str>, at: P
     }
 }
 
+/// Another managed file in the repository can itself be a link to the one being forgotten.
+/// Moving its destination out would leave that other link pointing at nothing.
+pub fn check_link_dependents(w: Wanted, wanted: Vec<Wanted>, at: Places) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let gone = std.sys.Fs.resolve(w.source)?
+    let others: Vec<str> = []
+    for other in wanted {
+        if other.target == w.target || other.source == w.source { continue }
+        if !(kind_at(other.source)? is .Some(k) && k is .Symlink) { continue }
+        // A link that is already broken depends on nothing that is still here.
+        let dest = std.sys.Fs.resolve(other.source) catch { std.sys.IoError { .. } => continue }
+        if dest == gone || (w.whole && is_under(dest, gone)) { others.push(std.path.relative(at.repo, other.source)) }
+    }
+    if !others.is_empty() {
+        let rel = std.path.relative(at.repo, w.source)
+        fail Stop { msg: "${std.text.join(others, ", ")} in the repository links to $rel, so it has to stay in the repository" }
+    }
+}
+
 /// Put the symlink back, unless something new is at its path now.
 priv fn restore_link(link_raw: str, target: str) needs { std.sys.Fs, std.sys.Stdio } {
     if (kind_at(target) ?? .Some(.Other)).is_some() { return }
@@ -263,6 +281,7 @@ priv fn forget(plan: Plan, wanted: Vec<Wanted>, record: Vec<str>, at: Places, ar
     let link_raw = std.sys.Fs.read_link(path)?
     let saved = version(w.source)?
     check_shared_source(w, wanted, at)?
+    check_link_dependents(w, wanted, at)?
     let repo_all = repo_files(at.repo)?
     let config_edit = entry_to_remove(entries, w, repo_all, at.repo)
     let edits_config = !(config_edit is .Keep)

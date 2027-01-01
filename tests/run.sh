@@ -688,6 +688,13 @@ ok 'forget refuses a folder file whose repository copy is also linked elsewhere'
 run forget "$HOME/.dup1"
 ok 'forget refuses an individual file whose repository copy is also linked elsewhere' '[ $rc = 2 ] && [[ $out == *"~/.dup2"* ]] && [ "$before" = "$(tree)" ]'
 printf '%s\n' "$saved_toml" > "$FR/bloodline.toml"
+# A repository link to the file being forgotten would be left pointing at nothing.
+printf 'r = 1\n' > "$FR/cfg/app/real.conf"; ln -s real.conf "$FR/cfg/app/alias.conf"
+run apply
+before=$(tree)
+run forget "$HOME/.cfg/app/real.conf"
+ok 'forget refuses a file that another repository link points to' '[ $rc = 2 ] && [[ $out == *"cfg/app/alias.conf"*"links to cfg/app/real.conf"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.cfg/app/real.conf" "$HOME/.cfg/app/alias.conf" "$FR/cfg/app/real.conf" "$FR/cfg/app/alias.conf"
 rm "$FR/cfg/app/a.conf" "$FR/dup.rc"
 run apply
 ok 'clean up shared-source links before last-file test' '[ $rc = 0 ] && [ ! -L "$HOME/mirror/app/a.conf" ] && [ ! -L "$HOME/.dup1" ]'
