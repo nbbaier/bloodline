@@ -142,21 +142,33 @@ pub fn check_after_forget(edited_text: str, w: Wanted, repo_all: Vec<str>, at: P
     }
 }
 
-/// Another managed file in the repository can itself be a link to the one being forgotten.
-/// Moving its destination out would leave that other link pointing at nothing.
-pub fn check_link_dependents(w: Wanted, wanted: Vec<Wanted>, at: Places) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+/// Links in the repository that moving `w` out would break. A link elsewhere in the repository
+/// that points at the moved file, or into the moved folder, would be left pointing at nothing. A
+/// relative link inside the moved folder that points outside it would point somewhere else.
+pub fn check_link_dependents(w: Wanted, files: Vec<str>, at: Places) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
     let gone = std.sys.Fs.resolve(w.source)?
-    let others: Vec<str> = []
-    for other in wanted {
-        if other.target == w.target || other.source == w.source { continue }
-        if !(kind_at(other.source)? is .Some(k) && k is .Symlink) { continue }
+    let rel = std.path.relative(at.repo, w.source)
+    let pointing: Vec<str> = []
+    let leaving: Vec<str> = []
+    for file in files {
+        let path = std.path.join(at.repo, file)
+        if !(kind_at(path)? is .Some(k) && k is .Symlink) { continue }
+        if is_at_or_under(path, w.source) {
+            let to = std.sys.Fs.read_link(path)?
+            if std.path.is_abs(to) { continue }
+            let dest = std.path.normalize(std.path.join(std.path.parent(path) ?? "/", to))
+            if !is_at_or_under(dest, w.source) { leaving.push(file.clone()) }
+            continue
+        }
         // A link that is already broken depends on nothing that is still here.
-        let dest = std.sys.Fs.resolve(other.source) catch { std.sys.IoError { .. } => continue }
-        if dest == gone || (w.whole && is_under(dest, gone)) { others.push(std.path.relative(at.repo, other.source)) }
+        let dest = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => continue }
+        if dest == gone || (w.whole && is_under(dest, gone)) { pointing.push(file.clone()) }
     }
-    if !others.is_empty() {
-        let rel = std.path.relative(at.repo, w.source)
-        fail Stop { msg: "${std.text.join(others, ", ")} in the repository links to $rel, so it has to stay in the repository" }
+    if !pointing.is_empty() {
+        fail Stop { msg: "${std.text.join(pointing, ", ")} in the repository links to $rel, so it has to stay in the repository" }
+    }
+    if !leaving.is_empty() {
+        fail Stop { msg: "${std.text.join(leaving, ", ")} is a relative link to something outside $rel, and would break if the folder moved" }
     }
 }
 
@@ -281,8 +293,8 @@ priv fn forget(plan: Plan, wanted: Vec<Wanted>, record: Vec<str>, at: Places, ar
     let link_raw = std.sys.Fs.read_link(path)?
     let saved = version(w.source)?
     check_shared_source(w, wanted, at)?
-    check_link_dependents(w, wanted, at)?
     let repo_all = repo_files(at.repo)?
+    check_link_dependents(w, repo_all, at)?
     let config_edit = entry_to_remove(entries, w, repo_all, at.repo)
     let edits_config = !(config_edit is .Keep)
     let edited_text = match config_edit {

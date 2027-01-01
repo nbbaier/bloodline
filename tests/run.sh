@@ -695,6 +695,21 @@ before=$(tree)
 run forget "$HOME/.cfg/app/real.conf"
 ok 'forget refuses a file that another repository link points to' '[ $rc = 2 ] && [[ $out == *"cfg/app/alias.conf"*"links to cfg/app/real.conf"* ]] && [ "$before" = "$(tree)" ]'
 rm "$HOME/.cfg/app/real.conf" "$HOME/.cfg/app/alias.conf" "$FR/cfg/app/real.conf" "$FR/cfg/app/alias.conf"
+# The same holds for links inside a whole-folder link, in both directions.
+mkdir -p "$FR/shared" "$FR/wapp"; printf 's = 1\n' > "$FR/shared/real"; ln -s ../shared/real "$FR/wapp/alias"; printf 'k = 1\n' > "$FR/wapp/keep"
+printf '\n[[link]]\nfrom = "shared/real"\nto = "~/.real"\n\n[[link]]\nfrom = "wapp"\nto = "~/.wapp"\nwhole = true\n' >> "$FR/bloodline.toml"
+run apply
+before=$(tree)
+run forget "$HOME/.real"
+ok 'forget refuses a file that a link inside a whole folder points to' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"links to shared/real"* ]] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.wapp"
+ok 'forget refuses a whole folder holding a relative link out of it' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"outside wapp"* ]] && [ "$before" = "$(tree)" ]'
+rm "$FR/wapp/alias"; ln -s keep "$FR/wapp/alias"
+run forget "$HOME/.wapp"
+ok 'forget moves a whole folder whose relative links stay inside it' '[ $rc = 0 ] && [ -d "$HOME/.wapp" ] && [ ! -L "$HOME/.wapp" ] && [ "$(readlink "$HOME/.wapp/alias")" = keep ] && [ "$(cat "$HOME/.wapp/alias")" = "k = 1" ]'
+run forget "$HOME/.real"
+ok 'forget moves the file once nothing links to it' '[ $rc = 0 ] && [ ! -L "$HOME/.real" ] && [ "$(cat "$HOME/.real")" = "s = 1" ]'
+rm -rf "$HOME/.wapp" "$HOME/.real"
 rm "$FR/cfg/app/a.conf" "$FR/dup.rc"
 run apply
 ok 'clean up shared-source links before last-file test' '[ $rc = 0 ] && [ ! -L "$HOME/mirror/app/a.conf" ] && [ ! -L "$HOME/.dup1" ]'
