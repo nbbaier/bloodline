@@ -703,7 +703,14 @@ before=$(tree)
 run forget "$HOME/.real"
 ok 'forget refuses a file that a link inside a whole folder points to' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"links to shared/real"* ]] && [ "$before" = "$(tree)" ]'
 run forget "$HOME/.wapp"
-ok 'forget refuses a whole folder holding a relative link out of it' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"outside wapp"* ]] && [ "$before" = "$(tree)" ]'
+ok 'forget refuses a whole folder holding a relative link out of it' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"would stop working if wapp moved"* ]] && [ "$before" = "$(tree)" ]'
+rm "$FR/wapp/alias"; ln -s "$FR/wapp/keep" "$FR/wapp/alias"; before=$(tree)
+run forget "$HOME/.wapp"
+ok 'forget refuses a whole folder holding an absolute link into itself' '[ $rc = 2 ] && [[ $out == *"wapp/alias"*"would stop working"* ]] && [ "$before" = "$(tree)" ]'
+rm "$FR/wapp/alias"; ln -s keep "$FR/wapp/alias"; printf 'ign/\n' > "$FR/wapp/.gitignore"; mkdir "$FR/wapp/ign"; ln -s ../../shared/real "$FR/wapp/ign/out"; before=$(tree)
+run forget "$HOME/.wapp"
+ok 'forget checks links Git ignores inside a whole folder' '[ $rc = 2 ] && [[ $out == *"wapp/ign/out"*"would stop working"* ]] && [ "$before" = "$(tree)" ]'
+rm -r "$FR/wapp/ign" "$FR/wapp/.gitignore"; ln -s /etc/hosts "$FR/wapp/abs"
 rm "$FR/wapp/alias"; ln -s keep "$FR/wapp/alias"
 run forget "$HOME/.wapp"
 ok 'forget moves a whole folder whose relative links stay inside it' '[ $rc = 0 ] && [ -d "$HOME/.wapp" ] && [ ! -L "$HOME/.wapp" ] && [ "$(readlink "$HOME/.wapp/alias")" = keep ] && [ "$(cat "$HOME/.wapp/alias")" = "k = 1" ]'
