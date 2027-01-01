@@ -27,6 +27,11 @@ priv struct AddArgs {
 }
 
 @derive(cli.Command)
+priv struct ForgetArgs {
+    @cli.Command(positional: true, value_name: "PATH", help: "The managed file to put back as a real file") file: str,
+}
+
+@derive(cli.Command)
 priv struct FixArgs {
     @cli.Command(positional: true, value_name: "PATH", help: "The path that should be a link") file: str,
     @cli.Command(value_name: "live|repo", help: "Which version to keep, without asking") keep: Option<str> = .None,
@@ -48,6 +53,7 @@ priv enum Verb {
     @cli.Command(help: "Show links that need attention and unsaved changes (changes nothing)") Status(StatusArgs),
     @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
     @cli.Command(help: "Move a file into the repository and link it back") Add(AddArgs),
+    @cli.Command(help: "Put a managed file back as a real file and stop managing it") Forget(ForgetArgs),
     @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
     @cli.Command(help: "Refresh package lists and commit changes, or push outstanding commits") Save(SaveArgs),
     @cli.Command(help: "Reverse the latest apply or fix") Undo(UndoArgs),
@@ -295,6 +301,7 @@ pub fn main() -> u8 {
                         .Status(args) => status(plan, at, lists, args)?,
                         .Apply(args) => apply(plan, record, at, args)?,
                         .Add(args) => add(wanted, record, at, args)?,
+                        .Forget(args) => forget(plan, wanted, record, at, args)?,
                         .Fix(args) => fix(plan, record, at, args)?,
                         .Save(args) => save(plan, at, lists, args)?,
                         .Undo(_) => 0,

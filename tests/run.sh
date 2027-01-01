@@ -509,6 +509,177 @@ srun apply; sok 'apply links one source at two targets' '[ $rc = 0 ] && [ -L "$H
 echo rc > "$HOME/.foorc"
 srun add "$HOME/.foorc"; sok 'add works when sources are linked at two targets' '[ $rc = 0 ] && [ "$(readlink "$HOME/.foorc")" = "$SR/home/.foorc" ]'
 srun status; sok 'status is clean after that add' '[ $rc = 0 ]'
+
+# Forgetting managed files and whole folders, in a clean throwaway home.
+unset DOTFILES; new_home
+FR="$SR" FS="$XDG_STATE_HOME/bloodline"
+fmode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+mkdir -p "$FR/config/sub" "$FR/config/git" "$FR/whole/kar/nested" "$FR/zshenv" "$FR/apps/my app"
+printf 'a = 1\n' > "$FR/config/top.toml"
+printf 'nested = 1\n' > "$FR/config/sub/item.toml"; chmod 751 "$FR/config/sub/item.toml"
+printf '[user]\n' > "$FR/config/git/config"
+printf 'curl = 1\n' > "$FR/config/curlrc"
+ln -s curlrc "$FR/config/.curlrc"
+printf 'export Z=1\n' > "$FR/zshenv/.zshenv"
+printf 'whole-k\n' > "$FR/whole/kar/nested/k.json"; chmod 755 "$FR/whole/kar/nested/k.json"
+chmod 750 "$FR/whole/kar"
+printf 'sp = 1\n' > "$FR/apps/my app/cfg.txt"
+cat > "$FR/bloodline.toml" <<'T'
+# top comment
+[[link]]
+from = "config"
+to = "~/.config"
+
+# comment above zshenv
+[[link]] # header inline
+from = "zshenv/.zshenv" # from inline
+to = "~/.zshenv" # to inline
+
+[[link]]
+from = "whole/kar"
+to = "~/.config/kar"
+whole = true
+
+[[link]]
+from = "apps/my app/cfg.txt"
+to = "~/Library/My App/cfg.txt"
+T
+git -C "$FR" init -q -b main; git -C "$FR" config user.name t; git -C "$FR" config user.email t@example.com
+git -C "$FR" add -A; git -C "$FR" commit -qm start
+run apply
+ok 'forget fixture applies cleanly' '[ $rc = 0 ]'
+run status
+ok 'forget fixture starts clean' '[ $rc = 0 ]'
+
+# Round trip: add FILE then forget FILE restores file, permissions, config, record and leaves no empty folders.
+printf 'hello roundtrip\n' > "$HOME/.roundrc"
+chmod 751 "$HOME/.roundrc"
+rt_file_sum=$(cksum "$HOME/.roundrc")
+rt_toml_sum=$(cksum "$FR/bloodline.toml")
+rt_rec_sum=$(cksum "$FS/links")
+run add "$HOME/.roundrc"
+ok 'round trip add moves file into home/ and updates config and record' '[ $rc = 0 ] && [ "$(readlink "$HOME/.roundrc")" = "$FR/home/.roundrc" ] && [ -d "$FR/home" ]'
+run forget "$HOME/.roundrc"
+ok 'round trip forget restores file, permissions, config, record and removes empty folders' '[ $rc = 0 ] && [ ! -L "$HOME/.roundrc" ] && [ -f "$HOME/.roundrc" ] && [ "$(cksum "$HOME/.roundrc")" = "$rt_file_sum" ] && [ "$(fmode "$HOME/.roundrc")" = 751 ] && [ "$(cksum "$FR/bloodline.toml")" = "$rt_toml_sum" ] && [ "$(cksum "$FS/links")" = "$rt_rec_sum" ] && [ ! -e "$FR/home" ] && [[ $out == *"bloodline.toml"* ]]'
+run status
+ok 'status exits 0 after add+forget round trip' '[ $rc = 0 ]'
+rm "$HOME/.roundrc"
+
+# undo after forget stops at bloodline add and does not reverse the earlier apply.
+before=$(tree)
+run undo
+ok 'undo after forget exits 2, points to bloodline add and changes nothing' '[ $rc = 2 ] && [[ $out == *"bloodline add"* && $out == *"nothing was changed"* ]] && [ -L "$HOME/.zshenv" ] && [ "$before" = "$(tree)" ]'
+run undo --dry-run
+ok 'undo --dry-run after forget also exits 2 and points to bloodline add' '[ $rc = 2 ] && [[ $out == *"bloodline add"* ]] && [ "$before" = "$(tree)" ]'
+
+# Refusals: every refusal exits 2 and changes nothing.
+before=$(tree)
+run forget "$HOME/.not-managed"
+ok 'forget refuses an unmanaged path' '[ $rc = 2 ] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.config"
+ok 'forget refuses a folder linked file by file' '[ $rc = 2 ] && [[ $out == *"one at a time"* ]] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.config/git"
+ok 'forget refuses a subfolder under a folder linked file by file' '[ $rc = 2 ] && [[ $out == *"one at a time"* ]] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.config/kar/nested/k.json"
+ok 'forget refuses a file inside a whole = true folder with guidance' '[ $rc = 2 ] && [[ $out == *"~/.config/kar"* && $out == *"whole = true"* && $out == *"apply"* ]] && [ "$before" = "$(tree)" ]'
+run forget "$HOME/.config/.curlrc"
+ok 'forget refuses when the repository file is itself a link' '[ $rc = 2 ] && [[ $out == *"link"* ]] && [ "$before" = "$(tree)" ]'
+
+# Link not currently correct: missing, replaced, moved, foreign.
+rm "$HOME/.zshenv"
+before=$(tree)
+run forget "$HOME/.zshenv"
+ok 'forget refuses a missing link and points to apply' '[ $rc = 2 ] && [[ $out == *"apply"* ]] && [ "$before" = "$(tree)" ]'
+printf 'changed\n' > "$HOME/.zshenv"
+before=$(tree)
+run forget "$HOME/.zshenv"
+ok 'forget refuses a replaced link and points to fix' '[ $rc = 2 ] && [[ $out == *"fix"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.zshenv"; ln -s "$FR/config/top.toml" "$HOME/.zshenv"
+before=$(tree)
+run forget "$HOME/.zshenv"
+ok 'forget refuses a moved link and points to apply' '[ $rc = 2 ] && [[ $out == *"apply"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.zshenv"; ln -s /elsewhere "$HOME/.zshenv"
+before=$(tree)
+run forget "$HOME/.zshenv"
+ok 'forget refuses a foreign link and points to fix' '[ $rc = 2 ] && [[ $out == *"fix"* ]] && [ "$before" = "$(tree)" ]'
+rm "$HOME/.zshenv"; ln -s "$FR/zshenv/.zshenv" "$HOME/.zshenv"
+
+# Forgetting a file with its own entry deletes only that entry's lines; comments above stay byte-for-byte unchanged.
+cat > "$sh/expected.toml" <<'T'
+# top comment
+[[link]]
+from = "config"
+to = "~/.config"
+
+# comment above zshenv
+
+[[link]]
+from = "whole/kar"
+to = "~/.config/kar"
+whole = true
+
+[[link]]
+from = "apps/my app/cfg.txt"
+to = "~/Library/My App/cfg.txt"
+T
+head_before=$(git -C "$FR" rev-parse HEAD)
+run forget '~/.zshenv'
+ok 'forget with own entry restores file, keeps comments above byte-for-byte, removes empty folder and record' '[ $rc = 0 ] && [ ! -L "$HOME/.zshenv" ] && [ "$(cat "$HOME/.zshenv")" = "export Z=1" ] && [ ! -e "$FR/zshenv" ] && cmp -s "$FR/bloodline.toml" "$sh/expected.toml" && ! grep -Fxq "$HOME/.zshenv" "$FS/links" && [[ $out == *"removed its entry from bloodline.toml"* ]]'
+ok 'forget leaves the repository deletion uncommitted' '[ "$(git -C "$FR" rev-parse HEAD)" = "$head_before" ] && git -C "$FR" status --porcelain | grep -q "zshenv/.zshenv"'
+run status
+ok 'status exits 0 after forgetting an individual entry' '[ $rc = 0 ]'
+
+# Forgetting a file under a folder linked file by file leaves bloodline.toml unchanged and cleans up empty subfolders.
+toml_before=$(cksum "$FR/bloodline.toml")
+run forget "$HOME/.config/sub/item.toml"
+ok 'forget under a file-by-file folder keeps permissions, leaves bloodline.toml unchanged and removes empty repo subfolder' '[ $rc = 0 ] && [ ! -L "$HOME/.config/sub/item.toml" ] && [ "$(cat "$HOME/.config/sub/item.toml")" = "nested = 1" ] && [ "$(fmode "$HOME/.config/sub/item.toml")" = 751 ] && [ ! -e "$FR/config/sub" ] && [ -d "$FR/config" ] && [ "$(cksum "$FR/bloodline.toml")" = "$toml_before" ] && ! grep -Fxq "$HOME/.config/sub/item.toml" "$FS/links" && [[ $out == *"bloodline.toml was not changed"* ]]'
+run status
+ok 'status exits 0 after forgetting a file under a linked folder' '[ $rc = 0 ]'
+
+# Forgetting a whole = true folder restores the real folder with contents and permissions and deletes its entry.
+run forget "$HOME/.config/kar"
+ok 'forget of whole = true folder restores folder, contents, permissions, removes entry and empty repo parent' '[ $rc = 0 ] && [ ! -L "$HOME/.config/kar" ] && [ -d "$HOME/.config/kar" ] && [ "$(fmode "$HOME/.config/kar")" = 750 ] && [ "$(cat "$HOME/.config/kar/nested/k.json")" = "whole-k" ] && [ "$(fmode "$HOME/.config/kar/nested/k.json")" = 755 ] && [ ! -e "$FR/whole" ] && ! grep -q "whole/kar" "$FR/bloodline.toml" && ! grep -Fxq "$HOME/.config/kar" "$FS/links"'
+run status
+ok 'status exits 0 after forgetting a whole = true folder' '[ $rc = 0 ]'
+
+# Relative path with spaces works.
+out=$(cd "$HOME" && "$bin" forget "Library/My App/cfg.txt" 2>&1 </dev/null); rc=$?
+ok 'forget accepts a relative path with spaces' '[ $rc = 0 ] && [ ! -L "$HOME/Library/My App/cfg.txt" ] && [ "$(cat "$HOME/Library/My App/cfg.txt")" = "sp = 1" ] && [ ! -e "$FR/apps" ]'
+run status
+ok 'status exits 0 after forgetting a path with spaces' '[ $rc = 0 ]'
+
+# Refuses if forgetting would leave bloodline.toml with no [[link]] entries or an empty folder entry.
+rm "$HOME/.config/git/config" "$FR/config/git/config" "$HOME/.config/curlrc" "$FR/config/curlrc" "$HOME/.config/.curlrc" "$FR/config/.curlrc"
+rmdir "$FR/config/git"
+run apply
+ok 'prepare single-file folder entry for refusal check' '[ $rc = 0 ]'
+before=$(tree)
+run forget "$HOME/.config/top.toml"
+ok 'forget refuses when leaving a folder entry with no files' '[ $rc = 2 ] && [ -L "$HOME/.config/top.toml" ] && [ "$before" = "$(tree)" ]'
+
+# Partway failures put everything back.
+if [ "$(id -u)" != 0 ]; then
+    printf 'roll\n' > "$HOME/.rollrc"
+    run add "$HOME/.rollrc"
+    ok 'prepare file for forget rollback checks' '[ $rc = 0 ] && [ -L "$HOME/.rollrc" ]'
+    old_toml=$(cksum "$FR/bloodline.toml"); old_rec=$(cksum "$FS/links")
+    chmod 555 "$FR/home"
+    run forget "$HOME/.rollrc"
+    chmod 755 "$FR/home"
+    ok 'a failed move restores the link and leaves repo, config and record intact' '[ $rc = 2 ] && [ "$(readlink "$HOME/.rollrc")" = "$FR/home/.rollrc" ] && [ "$(cat "$FR/home/.rollrc")" = roll ] && [ "$old_toml" = "$(cksum "$FR/bloodline.toml")" ] && [ "$old_rec" = "$(cksum "$FS/links")" ]'
+    chmod 555 "$FR"
+    run forget "$HOME/.rollrc"
+    chmod 755 "$FR"
+    ok 'a failed config write restores repo file, link, config and record' '[ $rc = 2 ] && [ "$(readlink "$HOME/.rollrc")" = "$FR/home/.rollrc" ] && [ "$(cat "$FR/home/.rollrc")" = roll ] && [ "$old_toml" = "$(cksum "$FR/bloodline.toml")" ] && [ "$old_rec" = "$(cksum "$FS/links")" ]'
+    chmod 555 "$FS"
+    run forget "$HOME/.rollrc"
+    chmod 755 "$FS"
+    ok 'a failed record write restores config, repo file, link and record' '[ $rc = 2 ] && [ "$(readlink "$HOME/.rollrc")" = "$FR/home/.rollrc" ] && [ "$(cat "$FR/home/.rollrc")" = roll ] && [ "$old_toml" = "$(cksum "$FR/bloodline.toml")" ] && [ "$old_rec" = "$(cksum "$FS/links")" ]'
+    run forget "$HOME/.rollrc"
+    ok 'forget succeeds once permissions are restored' '[ $rc = 0 ] && [ ! -L "$HOME/.rollrc" ] && [ "$(cat "$HOME/.rollrc")" = roll ]'
+    run status
+    ok 'status exits 0 after rollback recovery and forget' '[ $rc = 0 ]'
+fi
 rm -rf $homes
 
 if bash "$(dirname "$0")/undo.sh" "$bin"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi

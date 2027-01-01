@@ -1,0 +1,300 @@
+namespace bloodline
+
+test "without_entry removes only the entry's lines and keeps comments above and all other bytes" {
+    let base = "# file header\n[[link]]\nfrom = 'config'\nto = '~/.config'\n\n# comment above zshenv\n[[link]] # header note\nfrom = 'z/.zshenv' # from note\nto = '~/.zshenv' # to note\n\n[[link]]\nfrom = 'jq/.jq'\nto = '~/.jq'\n"
+    let expected = "# file header\n[[link]]\nfrom = 'config'\nto = '~/.config'\n\n# comment above zshenv\n\n[[link]]\nfrom = 'jq/.jq'\nto = '~/.jq'\n"
+    assert without_entry(base, 1)? == expected
+}
+
+test "without_entry reverses with_entry byte-for-byte, including with a trailing comment" {
+    let plain = "[[link]]\nfrom = 'config'\nto = '~/.config'\n"
+    assert without_entry(with_entry(plain, "home/.foorc", "~/.foorc"), 1)? == plain
+    let with_comment = "[[link]]\nfrom = 'config'\nto = '~/.config'\n# keep this comment\n"
+    assert without_entry(with_entry(with_comment, "home/.foorc", "~/.foorc"), 1)? == with_comment
+}
+
+test "without_entry handles first, middle, last, whole, CRLF, packages and comments inside an entry" {
+    // First entry with blank line after it.
+    let first = "[[link]]\nfrom = 'a'\nto = '~/a'\n\n[[link]]\nfrom = 'b'\nto = '~/b'\n"
+    assert without_entry(first, 0)? == "[[link]]\nfrom = 'b'\nto = '~/b'\n"
+    // Middle entry with blank lines on both sides collapses only one separator blank line.
+    let mid = "[[link]]\nfrom = 'a'\nto = '~/a'\n\n[[link]]\nfrom = 'b'\nto = '~/b'\nwhole = true\n\n[[packages]]\nfile = 'p'\ncommand = 'echo a'\n"
+    assert without_entry(mid, 1)? == "[[link]]\nfrom = 'a'\nto = '~/a'\n\n[[packages]]\nfile = 'p'\ncommand = 'echo a'\n"
+    // No blank lines between entries.
+    let tight = "[[link]]\nfrom = 'a'\nto = '~/a'\n[[link]]\nfrom = 'b'\nto = '~/b'\n[[link]]\nfrom = 'c'\nto = '~/c'\n"
+    assert without_entry(tight, 1)? == "[[link]]\nfrom = 'a'\nto = '~/a'\n[[link]]\nfrom = 'c'\nto = '~/c'\n"
+    // Last entry with a comment directly above it and no trailing newline.
+    let last_comment = "[[link]]\nfrom = 'a'\nto = '~/a'\n# stay\n[[link]]\nfrom = 'b'\nto = '~/b'"
+    assert without_entry(last_comment, 1)? == "[[link]]\nfrom = 'a'\nto = '~/a'\n# stay\n"
+    // Standalone comment inside the entry is kept intact.
+    let inner_comment = "[[link]]\nfrom = 'a'\nto = '~/a'\n\n[[link]]\nfrom = 'b'\n# keep inner\nto = '~/b'\n\n[[link]]\nfrom = 'c'\nto = '~/c'\n"
+    assert without_entry(inner_comment, 1)? == "[[link]]\nfrom = 'a'\nto = '~/a'\n\n# keep inner\n\n[[link]]\nfrom = 'c'\nto = '~/c'\n"
+    // CRLF endings stay CRLF.
+    let crlf = "[[link]]\r\nfrom = 'a'\r\nto = '~/a'\r\n\r\n[[link]]\r\nfrom = 'b'\r\nto = '~/b'\r\n"
+    assert without_entry(crlf, 1)? == "[[link]]\r\nfrom = 'a'\r\nto = '~/a'\r\n"
+    // Inline array form is refused rather than rewriting the file.
+    let inline_arr = "link = [{ from = 'a', to = '~/a' }, { from = 'b', to = '~/b' }]\n"
+    let refused = try { let _ = without_entry(inline_arr, 1)?; "" } catch { Stop { msg } => msg }
+    assert refused.contains("edit bloodline.toml by hand")
+}
+
+test "own_entry tells individual and whole entries apart from folder-covered files" {
+    let entries = parse_config(CONFIG, "/h")?.links
+    assert own_entry(entries, Wanted { source: "/r/z/.zshenv", target: "/h/.zshenv" }, "/r") == .Some(2)
+    assert own_entry(entries, Wanted { source: "/r/config/kar", target: "/h/.config/kar", whole: true }, "/r") == .Some(1)
+    assert own_entry(entries, Wanted { source: "/r/config/a", target: "/h/.config/a" }, "/r") == .None
+}
+
+test "check_after_forget rejects configs that still link the path or become invalid" {
+    let at = places()
+    // Valid after removing an individual entry.
+    let edited = without_entry(CONFIG, 2)?
+    let w_z = Wanted { source: "${at.repo}/z/.zshenv", target: "/h/.zshenv" }
+    check_after_forget(edited, w_z, ["config/a", "config/kar/k.json", "z/.zshenv"], at)?
+    // Refuses if the resulting config still links something to that path.
+    let still_links = "[[link]]\nfrom = 'config'\nto = '~/.config'\n[[link]]\nfrom = 'other'\nto = '~/.zshenv'\n"
+    let still_msg = try { check_after_forget(still_links, w_z, ["config/a", "other", "z/.zshenv"], at)?; "" } catch { Stop { msg } => msg }
+    assert still_msg.contains("still link")
+    // Refuses if deleting the entry leaves no [[link]] entries.
+    let only = "[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+    let empty_msg = try { check_after_forget(without_entry(only, 0)?, w_z, ["z/.zshenv"], at)?; "" } catch { Stop { msg } => msg }
+    assert empty_msg.contains("no [[link]]")
+    // Refuses if forgetting the last file under a folder entry leaves that folder empty.
+    let folder_cfg = "[[link]]\nfrom = 'config'\nto = '~/.config'\n[[link]]\nfrom = 'z/.zshenv'\nto = '~/.zshenv'\n"
+    let w_a = Wanted { source: "${at.repo}/config/a", target: "/h/.config/a" }
+    let no_files_msg = try { check_after_forget(folder_cfg, w_a, ["config/a", "z/.zshenv"], at)?; "" } catch { Stop { msg } => msg }
+    assert no_files_msg.contains("no files at 'config'")
+}
+
+/// A small repository with a linked folder and one individually-linked file ready to forget.
+priv fn forget_setup() -> (Places, Wanted, str, str, str, Version, Version) needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let at = places()
+    let config_path = "${at.repo}/bloodline.toml"
+    let config_text = "[[link]]\nfrom = 'config'\nto = '~/.config'\n\n[[link]]\nfrom = 'home/sub/.foorc'\nto = '~/.foorc'\n"
+    put(config_path, config_text)?
+    put("${at.repo}/config/a", "a")?
+    let source = "${at.repo}/home/sub/.foorc"
+    let target = "/h/.foorc"
+    put(source, "mine")?
+    std.sys.Fs.symlink(source, target)?
+    std.sys.Fs.make_dir_all(at.state)?
+    write_record(["/h/.config/a", target.clone()], at)?
+    let w = Wanted { source, target }
+    let link_raw = std.sys.Fs.read_link(w.target)?
+    (at, w.clone(), config_path, config_text, link_raw, version(w.target)?, version(w.source)?)
+}
+
+test "forget moves the file back, updates config and record, and removes empty repo folders" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?
+        assert kind_at(w.target)? is .Some(k) && k is .File
+        assert std.sys.Fs.read_text(w.target)? == "mine"
+        assert !std.sys.Fs.exists(w.source)?
+        assert !std.sys.Fs.exists("${at.repo}/home")?
+        assert std.sys.Fs.exists(at.repo)?
+        assert std.sys.Fs.read_text(config_path)? == edited
+        assert read_record(at)? == ["/h/.config/a"]
+    }
+}
+
+test "forget under a file-by-file folder leaves config unchanged and removes only empty folders" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        let config_path = "${at.repo}/bloodline.toml"
+        let config_text = "[[link]]\nfrom = 'config'\nto = '~/.config'\n"
+        put(config_path, config_text)?
+        put("${at.repo}/config/keep", "keep")?
+        let source = "${at.repo}/config/sub/deep/f"
+        let target = "/h/.config/sub/deep/f"
+        put(source, "mine")?
+        std.sys.Fs.make_dir_all("/h/.config/sub/deep")?
+        std.sys.Fs.symlink(source, target)?
+        std.sys.Fs.make_dir_all(at.state)?
+        write_record(["/h/.config/keep", target.clone()], at)?
+        let w = Wanted { source, target }
+        take_out(w, w.source, version(w.target)?, version(w.source)?, config_path, config_text, config_text, false, read_record(at)?, at)?
+        assert kind_at(w.target)? is .Some(k) && k is .File && std.sys.Fs.read_text(w.target)? == "mine"
+        assert !std.sys.Fs.exists("${at.repo}/config/sub")?
+        assert std.sys.Fs.exists("${at.repo}/config/keep")?
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == ["/h/.config/keep"]
+    }
+}
+
+priv layer CrossVolumeForget: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EXDEV, r#from)
+    }
+    ..
+}
+
+test "forget explains a cross-volume move and restores the link" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        provide { CrossVolumeForget } {
+            let msg = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; "" } catch { Stop { msg } => msg, _ => ? }
+            assert msg.contains("different volumes")
+        }
+        assert std.sys.Fs.read_link(w.target)? == w.source
+        assert std.sys.Fs.read_text(w.source)? == "mine"
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == record
+    }
+}
+
+test "forget of a whole folder moves the folder and its contents back and updates config" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let at = places()
+        let config_path = "${at.repo}/bloodline.toml"
+        let config_text = "[[link]]\nfrom = 'config'\nto = '~/.config'\n\n[[link]]\nfrom = 'whole/kar'\nto = '~/.config/kar'\nwhole = true\n"
+        put(config_path, config_text)?
+        put("${at.repo}/config/a", "a")?
+        put("${at.repo}/whole/kar/sub/k.json", "{\"k\":1}")?
+        std.sys.Fs.make_dir_all("/h/.config")?
+        let w = Wanted { source: "${at.repo}/whole/kar", target: "/h/.config/kar", whole: true }
+        std.sys.Fs.symlink(w.source, w.target)?
+        std.sys.Fs.make_dir_all(at.state)?
+        write_record([w.target.clone()], at)?
+        let edited = without_entry(config_text, 1)?
+        take_out(w, w.source, version(w.target)?, version(w.source)?, config_path, config_text, edited, true, read_record(at)?, at)?
+        assert kind_at(w.target)? is .Some(k) && k is .Dir
+        assert std.sys.Fs.read_text("/h/.config/kar/sub/k.json")? == "{\"k\":1}"
+        assert !std.sys.Fs.exists(w.source)?
+        assert !std.sys.Fs.exists("${at.repo}/whole")?
+        assert std.sys.Fs.read_text(config_path)? == edited
+        assert read_record(at)?.is_empty()
+    }
+}
+
+test "forget rechecks link, source, config and record just before changing anything" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        // Source edited before take_out.
+        put(w.source, "edited")?
+        let stale_src = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale_src.contains("changed") && std.sys.Fs.read_link(w.target)? == w.source && std.sys.Fs.read_text(w.source)? == "edited"
+        put(w.source, "mine")?
+        let fresh_saved = version(w.source)?
+        // Config edited before take_out.
+        put(config_path, "# edited\n$config_text")?
+        let stale_cfg = try { take_out(w, link_raw, link_ver, fresh_saved, config_path, config_text, edited, true, record, at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale_cfg.contains("changed") && std.sys.Fs.read_link(w.target)? == w.source
+        put(config_path, config_text)?
+        // Record edited before take_out.
+        write_record(["/h/.other"], at)?
+        let stale_rec = try { take_out(w, link_raw, link_ver, fresh_saved, config_path, config_text, edited, true, record, at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale_rec.contains("changed") && std.sys.Fs.read_link(w.target)? == w.source
+        write_record(record, at)?
+        // Link replaced before take_out.
+        std.sys.Fs.remove(w.target)?
+        put(w.target, "real")?
+        let stale_link = try { take_out(w, link_raw, link_ver, fresh_saved, config_path, config_text, edited, true, record, at)?; "" } catch { Stop { msg } => msg, _ => ? }
+        assert stale_link.contains("changed") && std.sys.Fs.read_text(w.target)? == "real" && std.sys.Fs.read_text(w.source)? == "mine"
+    }
+}
+
+priv layer FailForgetRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: r#from.clone() }
+    }
+    ..
+}
+
+test "a failed move restores the link and leaves repository, config and record alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        provide { FailForgetRename } {
+            let failed = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed
+        }
+        assert std.sys.Fs.read_link(w.target)? == w.source
+        assert std.sys.Fs.read_text(w.source)? == "mine"
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == record
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+priv layer SaveDuringForget: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if r#from == "/h/.dotfiles/home/sub/.foorc" { std.sys.write_text(r#from, "last save")? }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+test "a save during forget move is caught and restored to the repository with the link back" {
+    provide { std.sys.MemFs, SaveDuringForget, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        let stopped = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; false } catch { Stop { .. } => true, _ => ? }
+        assert stopped
+        assert std.sys.Fs.read_link(w.target)? == w.source
+        assert std.sys.Fs.read_text(w.source)? == "last save"
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == record
+    }
+}
+
+test "a failed config or record write restores config, repository file and link" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        provide { FailConfigWrite } {
+            let failed = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed
+        }
+        assert std.sys.Fs.read_link(w.target)? == w.source
+        assert std.sys.Fs.read_text(w.source)? == "mine"
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == record
+
+        let link_ver2 = version(w.target)?
+        provide { FailRecordWrite } {
+            let failed = try { take_out(w, link_raw, link_ver2, saved, config_path, config_text, edited, true, record, at)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied, _ => ? }
+            assert failed
+        }
+        assert std.sys.Fs.read_link(w.target)? == w.source
+        assert std.sys.Fs.read_text(w.source)? == "mine"
+        assert std.sys.Fs.read_text(config_path)? == config_text
+        assert read_record(at)? == record
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+priv layer NewAtRepoDuringForget: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if path == "/h/.dotfiles/bloodline.toml" {
+            std.sys.write_text("/h/.dotfiles/home/sub/.foorc", "new in repo")?
+            fail std.sys.IoError { kind: .Denied, path: path.clone() }
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "a new file at the repository path is never overwritten on rollback" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (at, w, config_path, config_text, link_raw, link_ver, saved) = forget_setup()?
+        let edited = without_entry(config_text, 1)?
+        let record = read_record(at)?
+        provide { NewAtRepoDuringForget } {
+            let failed = try { take_out(w, link_raw, link_ver, saved, config_path, config_text, edited, true, record, at)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+            assert failed
+        }
+        assert std.sys.Fs.read_text(w.source)? == "new in repo"
+        assert kind_at(w.target)? is .Some(k) && k is .File && std.sys.Fs.read_text(w.target)? == "mine"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(w.target)
+    }
+}
