@@ -33,6 +33,15 @@ priv struct FixArgs {
     @cli.Command(help: "Keep the live version even if it looks like it holds a password or key") allow_secrets: bool,
 }
 
+@derive(cli.Command)
+priv struct SaveArgs {
+    @cli.Command(short: "p", help: "Push after committing, including earlier unpushed commits") push: bool,
+    @cli.Command(short: "m", value_name: "MESSAGE", help: "Commit message (default: chore: sync dotfiles)") message: Option<str> = .None,
+    @cli.Command(help: "Skip the confirmation question") yes: bool,
+    @cli.Command(help: "Allow changes that look like passwords or keys") allow_secrets: bool,
+    @cli.Command(positional: true, value_name: "PATH", help: "Only save these repository or linked paths") paths: Vec<str>,
+}
+
 /// Keeps the files in your dotfiles repository linked into your home folder.
 @derive(cli.Command)
 priv enum Verb {
@@ -40,6 +49,7 @@ priv enum Verb {
     @cli.Command(help: "Make missing links and remove leftover ones") Apply(ApplyArgs),
     @cli.Command(help: "Move a file into the repository and link it back") Add(AddArgs),
     @cli.Command(help: "Sort out a link that was replaced by a real file") Fix(FixArgs),
+    @cli.Command(help: "Refresh package lists and commit changes, or push outstanding commits") Save(SaveArgs),
     @cli.Command(help: "Reverse the latest apply or fix") Undo(UndoArgs),
 }
 
@@ -60,11 +70,11 @@ priv fn locate() -> Places needs { std.sys.Fs, std.sys.Env } fails { Stop } {
 }
 
 /// Every link `bloodline.toml` asks for, and its package lists.
-priv fn load_config(at: Places) -> (Places, Vec<Wanted>, Vec<PackageList>) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
+priv fn load_config(at: Places, saving: bool) -> (Places, Vec<Wanted>, Vec<PackageList>) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
     let config = std.path.join(at.repo, "bloodline.toml")
     if !std.sys.Fs.exists(config)? { fail Stop { msg: "there is no $config. Set DOTFILES if your repository is elsewhere" } }
     let parsed = parse_config(std.sys.Fs.read_text(config)?, at.home)?
-    let wanted = expand(parsed.links, repo_files(at.repo)?, at.repo)?
+    let wanted = expand_links(parsed.links, repo_files(at.repo)?, at.repo, saving)?
     let resolved = Places { repo_real: std.sys.Fs.resolve(at.repo)?, home: at.home.clone(), repo: at.repo.clone(), state: at.state.clone() }
     (resolved, wanted, parsed.packages)
 }
@@ -250,7 +260,7 @@ priv fn fix(plan: Plan, record: Vec<str>, at: Places, args: FixArgs) -> u8 needs
     }
     // The config or Git's list of files may have changed while the question was open.
     if args.keep.is_none() {
-        let (now, wanted, _) = load_config(locate()?)?
+        let (now, wanted, _) = load_config(locate()?, false)?
         if now.repo_real != at.repo_real || !wanted.contains(w) {
             fail Stop { msg: "the link for $name changed while bloodline was running. Run it again" }
         }
@@ -278,7 +288,7 @@ pub fn main() -> u8 {
                 // Undo uses its log, not the current config or record. Both may be what needs repair.
                 .Undo(args) => undo(at, args.dry_run)?,
                 _ => {
-                    let (at, wanted, lists) = load_config(at)?
+                    let (at, wanted, lists) = load_config(at, verb is .Save(_))?
                     let record = read_record(at)?
                     let plan = make_plan(wanted, record, at)?
                     match verb {
@@ -286,6 +296,7 @@ pub fn main() -> u8 {
                         .Apply(args) => apply(plan, record, at, args)?,
                         .Add(args) => add(wanted, record, at, args)?,
                         .Fix(args) => fix(plan, record, at, args)?,
+                        .Save(args) => save(plan, at, lists, args)?,
                         .Undo(_) => 0,
                     }
                 },
