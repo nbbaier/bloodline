@@ -336,7 +336,7 @@ rm "$R/alias" "$HOME/.throughrc"
 rm "$F"; printf 'first\nghp_madeupEXAMPLE00000000000\n' > "$F"
 before=$(tree)
 out=$("$bin" fix "$F" --keep live 2>&1 >"$top/diff" </dev/null); rc=$?
-ok 'a token is refused and only the diff contains the value' '[ $rc = 2 ] && [[ $out == *"line 2:"*"access token"* && $out != *"ghp_"* && $out == *"--allow-secrets"* ]] && grep -q ghp_ "$top/diff" && [ "$before" = "$(tree)" ]'
+ok 'a token is refused and neither the warning nor the diff contains the value' '[ $rc = 2 ] && [[ $out == *"line 2:"*"access token"* && $out != *"ghp_"* && $out == *"--allow-secrets"* ]] && ! grep -q ghp_ "$top/diff" && grep -Fxq "+[redacted]" "$top/diff" && grep -q "first" "$top/diff" && [ "$before" = "$(tree)" ]'
 run fix "$F" --keep live --allow-secrets; ok 'explicitly allow a made-up token' '[ $rc = 0 ] && [ -L "$F" ] && grep -q ghp_ "$src"'
 rm "$F"; printf 'binary\0content' > "$F"
 before=$(tree)

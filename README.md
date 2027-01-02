@@ -154,7 +154,8 @@ the originals and tells you where to find any backup it couldn't restore.
 
 Before keeping a live file, `fix` checks for common signs of passwords and keys. The check can
 miss secrets or flag harmless text. Review the file before overriding it with `--allow-secrets`.
-The warning omits the value, but **the diff shows file contents**, even with `--keep`.
+The warning omits the value, and matching lines are redacted from the diff, as in `save`. Other
+lines of the file are shown as they are.
 
 `fix` exits 0 on success, including when the link is already right or `apply` can handle it.
 Quitting exits 1. Without a terminal, a decision requires `--keep` or `fix` shows the difference

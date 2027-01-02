@@ -217,13 +217,26 @@ priv fn binary(data: [u8]) -> bool {
     try { std.bytes.validate_utf8(data)?; false } catch { std.Malformed { .. } => true }
 }
 
+/// The diff with any line that looks like it holds a password or key hidden, as `save` does.
+priv fn redacted(patch: str) -> str {
+    let out = ""
+    let hunk = false
+    for line in patch.lines() {
+        if line.starts_with("@@ ") { hunk = true }
+        let body = hunk && (line.starts_with("+") || line.starts_with("-") || line.starts_with(" "))
+        if body && !find_secrets("", line[1..line.len()]).is_empty() { out.push("${line[0..1]}[redacted]\n") }
+        else { out.push("$line\n") }
+    }
+    out
+}
+
 priv fn print_diff(saved: [u8], live: [u8]) needs { std.sys.Stdio } {
     if binary(saved) || binary(live) {
         say("These are binary files, so there is no diff to show.")
         return
     }
     let patch = diff.format_unified(saved, live, "repository", "live", 3)
-    let _ = std.sys.Stdio.write_out_or_broken_pipe(patch.view_of()) ?? false
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(redacted(std.text.from_utf8_lossy(patch.view_of()))) ?? false
 }
 
 priv fn fix(plan: Plan, record: Vec<str>, at: Places, args: FixArgs) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError, std.Malformed } {
